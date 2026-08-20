@@ -520,3 +520,14 @@ def test_saved_config_is_private(tmp_path: Path):
     path = tmp_path / "config.json"
     save_config(FusionConfig(openrouter_key="sk-secret"), path)
     assert (path.stat().st_mode & 0o777) == 0o600
+
+
+@pytest.mark.anyio
+async def test_prompt_addenda_endpoint(client: AsyncClient):
+    """GET /api/prompt/addenda returns the runtime addenda + default prompt."""
+    resp = await client.get("/api/prompt/addenda")
+    assert resp.status_code == 200
+    data = resp.json()
+    assert "fact-checking tools" in data["tools_addendum"]
+    assert "tool calls and tool results" in data["agentic_addendum"]
+    assert "Synthesizer" in data["default_prompt"]

@@ -4,170 +4,241 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Fusion App — Multi-LLM Panel</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='6' fill='%23fdf6e3'/><rect x='6' y='6' width='8' height='8' rx='2' fill='%23c2551f'/><rect x='18' y='6' width='8' height='8' rx='2' fill='%238f7a3e'/><rect x='6' y='18' width='8' height='8' rx='2' fill='%238f7a3e'/><rect x='18' y='18' width='8' height='8' rx='2' fill='%23c2551f'/></svg>" />
   <link rel="stylesheet" href="style.css" />
 </head>
 <body>
   <div id="app">
-    <!-- Header -->
+    <!-- Header: wordmark + view nav + status -->
     <header class="top-bar">
-      <h1>Fusion App</h1>
-      <span class="subtitle">Multi-LLM Panel</span>
-      <div class="header-badges">
-        <span class="key-badge" id="openrouterBadge">🔑 OR: —</span>
-        <span class="key-badge" id="ollamaBadge">🖥 Ollama: —</span>
-        <span class="key-badge" id="synthModeBadge" style="display:none;">⚡ Synth: ON</span>
-        <span class="key-badge" id="apiKeyBadge">🔐 API: —</span>
+      <h1 class="wordmark">FUS<em>I</em>ON</h1>
+      <nav class="view-nav" id="viewNav">
+        <a href="#panel" class="view-tab" data-view="panel">Panel</a>
+        <a href="#settings" class="view-tab" data-view="settings">Settings</a>
+        <a href="#prompt" class="view-tab" data-view="prompt">Synth Prompt</a>
+        <a href="#instructions" class="view-tab" data-view="instructions">Instructions</a>
+      </nav>
+      <div class="header-status">
+        <span class="key-badge" id="synthModeBadge" style="display:none;">⚡ Synth ON</span>
         <div class="status-badge" id="statusBadge">● Loading…</div>
       </div>
     </header>
 
-    <!-- API Key settings (collapsible) -->
-    <section class="settings-panel">
-      <button class="settings-toggle" id="settingsToggle">⚙ Settings</button>
-      <div class="settings-body" id="settingsBody">
-        <div class="settings-hint">Keys are stored locally in <code>~/.fusion_app/config.json</code> and never sent anywhere except to OpenRouter/Ollama.</div>
-        <div class="setting-row">
-          <label>OpenRouter API Key</label>
-          <div class="input-group">
-            <input type="password" id="openrouterKey" placeholder="sk-or-…" spellcheck="false" />
-            <button class="btn-sm" id="toggleKeyVis">👁</button>
+    <!-- ══ View: Panel ══════════════════════════════════════════ -->
+    <main class="view" id="view-panel">
+      <!-- Slot configuration grid -->
+      <section class="slots-grid" id="slotsGrid">
+        <!-- 5 slot cards injected by JS -->
+      </section>
+
+      <!-- Prompt input -->
+      <section class="prompt-area">
+        <textarea id="promptInput" rows="3" placeholder="Send a prompt to all enabled models…"></textarea>
+        <div class="prompt-controls">
+          <input type="text" id="systemPrompt" placeholder="Optional system prompt…" spellcheck="false" />
+          <button class="btn btn-accent" id="sendBtn">Send to All</button>
+          <button class="btn btn-stream" id="streamBtn">Stream</button>
+          <button class="btn btn-synth" id="synthBtn">Synthesize</button>
+        </div>
+      </section>
+
+      <!-- Benchmark comparison strip (appears when ≥2 slots report metrics) -->
+      <section class="comparison-strip" id="comparisonStrip" style="display:none;">
+        <details open>
+          <summary>Benchmark comparison</summary>
+          <div class="comparison-table-wrap">
+            <table class="comparison-table" id="comparisonTable">
+              <thead>
+                <tr><th>Slot</th><th>Model</th><th>TTFT</th><th>tok/s</th><th>Tokens out</th><th>Total</th><th>Source</th></tr>
+              </thead>
+              <tbody></tbody>
+            </table>
           </div>
-          <span class="key-hint" id="openrouterKeyHint"></span>
+        </details>
+      </section>
+
+      <!-- Response grid -->
+      <section class="responses-grid" id="responsesGrid">
+        <!-- 5 response panels injected by JS -->
+      </section>
+
+      <!-- Synth panel (hidden by default) -->
+      <section class="synth-panel" id="synthPanel" style="display:none;">
+        <div class="synth-header">
+          <span class="synth-title">⚡ Synthesized Output</span>
+          <span class="synth-model-name" id="synthModelName">—</span>
+          <span class="latency" id="synthLatency"></span>
+          <span class="warning-badge" id="synthWarning" style="display:none;"></span>
         </div>
-        <div class="setting-row">
-          <label>Ollama Base URL</label>
-          <input type="text" id="ollamaUrl" value="http://localhost:11434" spellcheck="false" />
+        <div class="synth-tools" id="synthTools" style="display:none;"></div>
+        <div class="synth-content" id="synthContent">
+          <span class="placeholder">Run a synthesis to see the merged response here.</span>
         </div>
-        <div class="setting-row">
-          <label>Slot Timeout (seconds)</label>
-          <input type="number" id="slotTimeout" min="1" step="1" placeholder="300" spellcheck="false" />
-          <span class="key-hint">Default cap for non-streaming draft &amp; synth calls. Each slot can override it under Advanced. Note: Ollama requests are hard-capped at 1200s by the HTTP client regardless of higher values here.</span>
-        </div>
-        <div class="setting-row">
-          <label>Synth Model Slot</label>
-          <select id="synthSlot" class="synth-slot-select">
-            <option value="-1">No synth</option>
-            <option value="0">Slot 0</option>
-            <option value="1">Slot 1</option>
-            <option value="2">Slot 2</option>
-            <option value="3">Slot 3</option>
-            <option value="4">Slot 4</option>
-          </select>
-          <span class="key-hint" id="synthSlotHint">Synth merges other model responses into one answer</span>
-        </div>
-        <div class="setting-row">
-          <label>Synth Mode (auto)</label>
-          <label class="toggle-switch">
-            <input type="checkbox" id="synthModeToggle" />
-            <span class="toggle-slider"></span>
-          </label>
-          <span class="key-hint">When ON, every chat auto-runs the synthesizer</span>
-        </div>
-        <div class="setting-row">
-          <label>Synth System Prompt</label>
-          <textarea id="synthSystemPrompt" rows="5" placeholder="Custom instructions for the synthesizer model…" spellcheck="false"></textarea>
-          <span class="key-hint">Customize how the synth model merges responses</span>
-        </div>
-        <div class="setting-row">
-          <label>Private API Key</label>
-          <div class="input-group">
-            <input type="password" id="privateApiKey" placeholder="For OpenCode / agent auth" spellcheck="false" />
-            <button class="btn-sm" id="toggleApiKeyVis">👁</button>
+        <div class="metrics-strip" id="synthMetrics" style="display:none;"></div>
+      </section>
+    </main>
+
+    <!-- ══ View: Settings ═══════════════════════════════════════ -->
+    <main class="view" id="view-settings" style="display:none;">
+      <div class="settings-dash">
+
+        <div class="settings-card">
+          <h2>Connections</h2>
+          <div class="card-badges">
+            <span class="key-badge" id="openrouterBadge">🔑 OR: —</span>
+            <span class="key-badge" id="ollamaBadge">🖥 Ollama: —</span>
+            <span class="key-badge" id="apiKeyBadge">🔐 API: —</span>
           </div>
-          <span class="key-hint" id="privateApiKeyHint"></span>
+          <div class="setting-row">
+            <label>OpenRouter API Key</label>
+            <div class="input-group">
+              <input type="password" id="openrouterKey" placeholder="sk-or-…" spellcheck="false" />
+              <button class="btn-sm" id="toggleKeyVis">👁</button>
+            </div>
+            <span class="key-hint" id="openrouterKeyHint"></span>
+          </div>
+          <div class="setting-row">
+            <label>Ollama Base URL</label>
+            <input type="text" id="ollamaUrl" value="http://localhost:11434" spellcheck="false" />
+          </div>
+          <div class="setting-row">
+            <label>Private API Key</label>
+            <div class="input-group">
+              <input type="password" id="privateApiKey" placeholder="For OpenCode / agent auth" spellcheck="false" />
+              <button class="btn-sm" id="toggleApiKeyVis">👁</button>
+            </div>
+            <span class="key-hint" id="privateApiKeyHint"></span>
+          </div>
+          <div class="settings-hint">Keys are stored locally in <code>~/.fusion_app/config.json</code> and never sent anywhere except to OpenRouter/Ollama.</div>
         </div>
-        <div class="settings-subhead">🔧 Tools (fact-checking for tool-enabled slots)</div>
-        <div class="setting-row">
-          <label>Context7 Docs Lookup</label>
-          <label class="toggle-switch">
-            <input type="checkbox" id="toolsContext7Toggle" checked />
-            <span class="toggle-slider"></span>
-          </label>
-          <span class="key-hint">Current library documentation. Keyless; an API key raises rate limits.</span>
+
+        <div class="settings-card">
+          <h2>Synthesis</h2>
+          <div class="setting-row">
+            <label>Synth Model Slot</label>
+            <select id="synthSlot" class="synth-slot-select">
+              <option value="-1">No synth</option>
+              <option value="0">Slot 0</option>
+              <option value="1">Slot 1</option>
+              <option value="2">Slot 2</option>
+              <option value="3">Slot 3</option>
+              <option value="4">Slot 4</option>
+            </select>
+            <span class="key-hint" id="synthSlotHint">Synth merges other model responses into one answer</span>
+          </div>
+          <div class="setting-row">
+            <label>Synth Mode (auto)</label>
+            <label class="toggle-switch">
+              <input type="checkbox" id="synthModeToggle" />
+              <span class="toggle-slider"></span>
+            </label>
+            <span class="key-hint">When ON, every chat auto-runs the synthesizer</span>
+          </div>
+          <div class="setting-row">
+            <label>Slot Timeout (seconds)</label>
+            <input type="number" id="slotTimeout" min="1" step="1" placeholder="300" spellcheck="false" />
+            <span class="key-hint">Default cap for non-streaming draft &amp; synth calls. Each slot can override it under Advanced. Ollama requests are hard-capped at 1200s by the HTTP client.</span>
+          </div>
+          <div class="setting-row">
+            <label>Draft Tool-Result Chars</label>
+            <input type="number" id="draftToolChars" min="1" step="100" placeholder="2000" spellcheck="false" />
+            <span class="key-hint">Agentic /v1 only: tool results are truncated to this length in the draft models' view. The synth model always sees full results.</span>
+          </div>
+          <div class="settings-hint">The synthesizer's system prompt has its own tab: <a href="#prompt">Synth Prompt</a>.</div>
         </div>
-        <div class="setting-row">
-          <label>Context7 API Key</label>
-          <input type="password" id="context7Key" placeholder="ctx7sk-… (optional)" spellcheck="false" />
-          <span class="key-hint" id="context7KeyHint"></span>
+
+        <div class="settings-card">
+          <h2>🔧 Tools <span class="card-sub">fact-checking for tool-enabled slots</span></h2>
+          <div class="setting-row">
+            <label>Context7 Docs Lookup</label>
+            <label class="toggle-switch">
+              <input type="checkbox" id="toolsContext7Toggle" checked />
+              <span class="toggle-slider"></span>
+            </label>
+            <span class="key-hint">Current library documentation. Keyless; an API key raises rate limits.</span>
+          </div>
+          <div class="setting-row">
+            <label>Context7 API Key</label>
+            <input type="password" id="context7Key" placeholder="ctx7sk-… (optional)" spellcheck="false" />
+            <span class="key-hint" id="context7KeyHint"></span>
+          </div>
+          <div class="setting-row">
+            <label>Web Search + Fetch</label>
+            <label class="toggle-switch">
+              <input type="checkbox" id="toolsWebToggle" checked />
+              <span class="toggle-slider"></span>
+            </label>
+            <span class="key-hint">Lets tool-enabled slots search the web and check that URLs resolve</span>
+          </div>
+          <div class="setting-row">
+            <label>Search Backend</label>
+            <select id="webSearchBackend">
+              <option value="duckduckgo">DuckDuckGo (keyless)</option>
+              <option value="searxng">SearXNG (self-hosted)</option>
+              <option value="brave">Brave (API key)</option>
+              <option value="tavily">Tavily (API key)</option>
+            </select>
+            <span class="key-hint">DuckDuckGo needs no key but can be flaky under heavy use</span>
+          </div>
+          <div class="setting-row" id="searxngUrlRow" style="display:none;">
+            <label>SearXNG Base URL</label>
+            <input type="text" id="searxngUrl" placeholder="http://192.168.1.x:8888" spellcheck="false" />
+          </div>
+          <div class="setting-row" id="braveKeyRow" style="display:none;">
+            <label>Brave API Key</label>
+            <input type="password" id="braveKey" spellcheck="false" />
+            <span class="key-hint" id="braveKeyHint"></span>
+          </div>
+          <div class="setting-row" id="tavilyKeyRow" style="display:none;">
+            <label>Tavily API Key</label>
+            <input type="password" id="tavilyKey" spellcheck="false" />
+            <span class="key-hint" id="tavilyKeyHint"></span>
+          </div>
+          <div class="setting-row">
+            <label>Max Tool Rounds</label>
+            <input type="number" id="toolsMaxIterations" min="1" step="1" placeholder="5" />
+            <span class="key-hint">Cap on tool-call rounds per request. Worst case adds ~rounds × slot timeout.</span>
+          </div>
         </div>
-        <div class="setting-row">
-          <label>Web Search + Fetch</label>
-          <label class="toggle-switch">
-            <input type="checkbox" id="toolsWebToggle" checked />
-            <span class="toggle-slider"></span>
-          </label>
-          <span class="key-hint">Lets tool-enabled slots search the web and check that URLs resolve</span>
-        </div>
-        <div class="setting-row">
-          <label>Search Backend</label>
-          <select id="webSearchBackend">
-            <option value="duckduckgo">DuckDuckGo (keyless)</option>
-            <option value="searxng">SearXNG (self-hosted)</option>
-            <option value="brave">Brave (API key)</option>
-            <option value="tavily">Tavily (API key)</option>
-          </select>
-          <span class="key-hint">DuckDuckGo needs no key but can be flaky under heavy use</span>
-        </div>
-        <div class="setting-row" id="searxngUrlRow" style="display:none;">
-          <label>SearXNG Base URL</label>
-          <input type="text" id="searxngUrl" placeholder="http://192.168.1.x:8888" spellcheck="false" />
-        </div>
-        <div class="setting-row" id="braveKeyRow" style="display:none;">
-          <label>Brave API Key</label>
-          <input type="password" id="braveKey" spellcheck="false" />
-          <span class="key-hint" id="braveKeyHint"></span>
-        </div>
-        <div class="setting-row" id="tavilyKeyRow" style="display:none;">
-          <label>Tavily API Key</label>
-          <input type="password" id="tavilyKey" spellcheck="false" />
-          <span class="key-hint" id="tavilyKeyHint"></span>
-        </div>
-        <div class="setting-row">
-          <label>Max Tool Rounds</label>
-          <input type="number" id="toolsMaxIterations" min="1" step="1" placeholder="5" />
-          <span class="key-hint">Cap on tool-call rounds per request. Worst case adds ~rounds × slot timeout.</span>
-        </div>
-        <div class="setting-row">
-          <button class="btn btn-primary" id="saveSettings">Save Settings</button>
+
+        <div class="settings-card settings-save-card">
+          <button class="btn btn-accent" id="saveSettings">Save Settings</button>
           <span class="save-msg" id="saveMsg"></span>
         </div>
       </div>
-    </section>
+    </main>
 
-    <!-- Slot configuration grid -->
-    <section class="slots-grid" id="slotsGrid">
-      <!-- 5 slot cards injected by JS -->
-    </section>
-
-    <!-- Prompt input -->
-    <section class="prompt-area">
-      <textarea id="promptInput" rows="3" placeholder="Send a prompt to all enabled models…"></textarea>
-      <div class="prompt-controls">
-        <input type="text" id="systemPrompt" placeholder="Optional system prompt…" spellcheck="false" />
-        <button class="btn btn-accent" id="sendBtn">► Send to All</button>
-        <button class="btn btn-stream" id="streamBtn">◉ Stream</button>
-        <button class="btn btn-synth" id="synthBtn">⚡ Synthesize</button>
+    <!-- ══ View: Synth Prompt ═══════════════════════════════════ -->
+    <main class="view" id="view-prompt" style="display:none;">
+      <div class="prompt-editor-wrap">
+        <div class="prompt-editor-head">
+          <h2>Synthesizer System Prompt</h2>
+          <span class="key-hint">How the synth model weighs and merges the drafts. Saved into <code>config.json</code>.</span>
+        </div>
+        <textarea id="synthSystemPrompt" class="prompt-editor" spellcheck="false" placeholder="Custom instructions for the synthesizer model…"></textarea>
+        <div class="prompt-editor-foot">
+          <span class="char-count" id="promptCharCount"></span>
+          <button class="btn btn-quiet" id="resetPromptBtn">Reset to default</button>
+          <button class="btn btn-accent" id="savePromptBtn">Save Prompt</button>
+          <span class="save-msg" id="savePromptMsg"></span>
+        </div>
+        <details class="addenda-box" id="addendaBox">
+          <summary>What gets appended at runtime</summary>
+          <p class="key-hint">These are added to your prompt automatically — you don't need to (and can't) edit them here.</p>
+          <h3>When the slot runs with fact-checking tools</h3>
+          <pre id="addendumTools">…</pre>
+          <h3>When an agentic client (OpenCode etc.) supplies its own tools via /v1</h3>
+          <pre id="addendumAgentic">…</pre>
+        </details>
       </div>
-    </section>
+    </main>
 
-    <!-- Response grid -->
-    <section class="responses-grid" id="responsesGrid">
-      <!-- 5 response panels injected by JS -->
-    </section>
-
-    <!-- Synth panel (hidden by default) -->
-    <section class="synth-panel" id="synthPanel" style="display:none;">
-      <div class="synth-header">
-        <span>⚡ Synthesized Output</span>
-        <span class="synth-model-name" id="synthModelName">—</span>
-        <span class="latency" id="synthLatency"></span>
-        <span class="warning-badge" id="synthWarning" style="display:none;"></span>
+    <!-- ══ View: Instructions ═══════════════════════════════════ -->
+    <main class="view" id="view-instructions" style="display:none;">
+      <div class="instructions-wrap" id="instructionsWrap">
+        <p class="placeholder">Loading…</p>
       </div>
-      <div class="synth-tools" id="synthTools" style="display:none;"></div>
-      <div class="synth-content" id="synthContent">
-        <span class="placeholder">Run a synthesis to see the merged response here.</span>
-      </div>
-    </section>
+    </main>
   </div>
 
   <script src="app.js"></script>

@@ -6,15 +6,15 @@
 
 Run up to **5 LLMs side-by-side** — OpenRouter cloud models + Ollama local models (across as many machines as you own) — from one dashboard with a REST API. Or run your own fusion model in OpenCode, Open WebUI, or anything that takes an OpenAI-compatible endpoint.
 
-![Fusion App — A Multi-LLM Panel for the Rest of Us](docs/hero.jpg)
+![Fusion App — A Multi-LLM Panel for the Rest of Us](docs/hero.png)
 
 Use it two ways:
 
 - **Compare** — send one prompt to every model at once and read the answers side by side. Great for evaluating a new local model against ones you trust, or cloud vs. local.
 - **Synthesize** — designate one slot as the **Synthesizer**: it reads all the other models' drafts and merges the best parts into a single, corrected answer (the [Mixture-of-Agents](https://arxiv.org/abs/2406.04692) pattern, self-hosted).
 
-![Two local models drafting side by side while a third synthesizes their answers](docs/panel-filled.png)
-*Two Ollama models on different machines answer in parallel; the slot-2 synthesizer merges their drafts into the output below.*
+![The Panel view with three slots configured across OpenRouter and two Ollama nodes](docs/home.png)
+*The Panel: an OpenRouter synth slot plus two Ollama models on different machines, each with fact-checking tools enabled.*
 
 > **Project status:** stable and feature-complete. Not actively maintained — issues and PRs may not receive timely responses.
 
@@ -60,9 +60,11 @@ curl http://localhost:8000/health
 - **Persistent config** — API keys and slot configuration saved to `~/.fusion_app/config.json` (file is `0600`; keys never leave the machine unmasked)
 - **Private API key** — one key secures **all** `/api/*` and `/v1/*` endpoints; the server refuses to bind to a non-loopback address without one (override with `--insecure`)
 - **Model discovery** — fetch available models from either provider with one click
-- **Dark-theme dashboard** — responsive web UI, works on desktop and mobile
+- **Benchmark metrics** — TTFT, tokens/sec, and token counts on every response, with a side-by-side comparison table per run; Ollama numbers come from the runtime itself, never estimated
+- **"Solar Forge" dashboard** — solarized-light web UI with four views: Panel, a Settings dashboard, a dedicated Synth Prompt editor (with the runtime addenda shown read-only), and built-in Instructions covering OpenWebUI/OpenCode/AnythingLLM setup
 - **REST API** — every feature exposed via clean HTTP endpoints for agent integration
 - **OpenAI-compatible API** — use the whole panel as a single "model" from Open WebUI, OpenCode, any OpenAI SDK, or custom scripts
+- **Agentic tool calling** — with synth mode on, `/v1` accepts client `tools` and every turn of the tool loop runs the full panel (see [Agentic tool calling on /v1](#agentic-tool-calling-on-v1))
 
 ## Project Structure
 
@@ -207,7 +209,12 @@ The synthesizer feature lets you use one model to merge the responses from all o
 4. The synthesized response appears in the purple **Synth Output** panel below the main responses
 
 **Custom synth prompt:**
-You can customize the synthesizer's behavior by editing the **Synth System Prompt** in settings. For example, for coding tasks:
+You can customize the synthesizer's behavior in the **Synth Prompt** tab — a dedicated editor with a live character/token count, a reset-to-default button, and a read-only view of the addenda the server appends at runtime:
+
+![The Synth Prompt tab with the editor and runtime addenda](docs/sys-prompt.png)
+*The Synth Prompt tab: your prompt on top, what the server appends at runtime below — the effective prompt is never a mystery.*
+
+For example, for coding tasks:
 
 ```
 You are an expert Meta-Developer. Below are proposed code solutions from specialized sub-agents.
@@ -401,7 +408,7 @@ In synth mode there is no synth output to stream until **every draft has finishe
 
 Recommended client/config settings for long panel runs:
 
-- **OpenCode (and similar agent tools)** — raise the per-provider timeout in its JSON config generously (e.g. `600000` ms) for the Fusion provider. Heartbeats reset *idle* timers, but a total-request timeout still needs headroom for the full draft + synthesis run. Note these clients work for plain chat only — tool/function calling is not supported (see [Limitations & Notes](#limitations--notes)).
+- **OpenCode (and similar agent tools)** — raise the per-provider timeout in its JSON config generously (e.g. `600000` ms) for the Fusion provider. Heartbeats reset *idle* timers, but a total-request timeout still needs headroom for the full draft + synthesis run — and in agentic use that run happens on **every** tool-loop step. With synth mode on, client tool calling is fully supported (see [Agentic tool calling on /v1](#agentic-tool-calling-on-v1)).
 - **Ollama** — set `keep_alive` (e.g. `OLLAMA_KEEP_ALIVE=1h`, or per-model) so panel models stay resident between requests. Without it, a panel can pay a cold-load penalty on several slots at once.
 - **Fusion `slot_timeout`** (default `300` s) — caps each draft. A draft that hits the cap doesn't fail the request; its timeout message is passed to the synthesizer in place of a draft. If your slowest slot legitimately needs longer (big model + long thinking), raise `slot_timeout` in Settings or via `PUT /api/config`.
 - **Reverse proxies** — the heartbeat keeps idle-read timeouts happy, but check any hard total-response limits (e.g. Cloudflare's 100 s default applies to the *first byte*, which heartbeats satisfy).
@@ -435,8 +442,8 @@ Recommended client/config settings for long panel runs:
 
 ## Configuration
 
-![Settings panel with per-slot providers and URL overrides](docs/settings.png)
-*Settings: global keys, the synthesizer slot and its system prompt, and per-slot URL overrides pointing at different Ollama machines.*
+![Settings dashboard with Connections, Synthesis, and Tools cards](docs/settings.png)
+*The Settings dashboard: connections, synthesis, and fact-checking tools as separate cards.*
 
 Config is stored at `~/.fusion_app/config.json` and auto-saved from the UI.
 
@@ -504,11 +511,11 @@ How it behaves:
   without tools and the response carries a warning badge — no crash, plain
   answer.
 - Non-streaming `/v1` responses include the trace at
-  `fusion_synth.tool_trace`; streaming `/v1` stays text-only. Client-supplied
-  OpenAI `tools` on `/v1` remain unsupported and dropped (see Limitations) —
-  these three layers are distinct: OpenWebUI-native tools = dropped by Fusion,
-  OpenWebUI's own default tools = work today and are invisible to Fusion,
-  Fusion-internal tools = server-side and invisible to clients.
+  `fusion_synth.tool_trace`. Client-supplied OpenAI `tools` on `/v1` are a
+  separate layer (see [Agentic tool calling on /v1](#agentic-tool-calling-on-v1)):
+  with synth mode on they run the agentic flow; when a request carries client
+  tools, the synth turn uses those *instead of* the internal fact-check tools
+  (client tools win). Draft slots keep their internal tools either way.
 - **SSRF guard:** `web_fetch` refuses URLs (and redirect hops) that resolve to
   loopback, RFC1918, link-local/metadata, or CGNAT ranges unless
   `allow_private_networks` is set. Only enable that if you understand the
@@ -518,6 +525,39 @@ The solve-first synth prompt example above is already tools-aware: its step 3
 tells the model to verify external-state claims with tools when they're
 available and to fall back to conservative, independently-known patterns when
 they're not — so the same prompt works with the slot's Tools toggle on or off.
+
+## Agentic tool calling on /v1
+
+With **synth mode on**, `/v1/chat/completions` accepts OpenAI `tools` /
+`tool_choice` and returns real `tool_calls`, so agentic clients (OpenCode,
+Cline, OpenWebUI in native function-calling mode) can drive Fusion as a
+fully agentic model — and **every turn of the tool loop gets the full fusion
+treatment**, not just the first draft:
+
+1. **Draft slots advise on every turn.** They never speak the tool protocol;
+   they see a plain-text view of the conversation (tool calls and results
+   flattened to prose, large results truncated to
+   `tools.draft_tool_result_chars`) plus a text catalog of the client's
+   tools, and each proposes the next action or a final answer.
+2. **The synth model is the sole tool-caller.** It gets the native
+   conversation (full history, real tool calls/results) plus the drafts
+   block plus the client's tool specs, and either emits `tool_calls`
+   (returned with `finish_reason: "tool_calls"`) or writes the final answer.
+3. **The client runs the loop.** It executes the calls, appends the results,
+   and re-sends the conversation; drafts re-deliberate with the new results
+   visible. The contract is stateless — nothing is stored server-side.
+
+Notes:
+- **Client tools win**: when a request carries `tools`, the synth turn uses
+  them instead of the internal fact-check tools. Draft slots keep their
+  internal Tools toggle behavior regardless.
+- Streaming requests run the turn non-streaming and emit the result as one
+  delta (full `tool_calls` or the final text); SSE heartbeats cover the
+  draft-gathering window.
+- The synth slot's model must support native tool calling (check with
+  `GET /api/models/ollama/capabilities?model=...` for Ollama models).
+- `fusion_synth.agentic: true` plus the per-turn draft responses ride along
+  in non-streaming responses for debugging.
 
 ## API Endpoints
 
@@ -534,8 +574,9 @@ All endpoints except `/health` and the UI require `Authorization: Bearer <privat
 | `GET` | `/api/models/openrouter` | List OpenRouter models |
 | `GET` | `/api/models/ollama` | List Ollama models (`?base_url=` targets a specific node) |
 | `GET` | `/api/models/ollama/capabilities` | Tool-capability check for one model (`?model=`, `?base_url=`) |
+| `GET` | `/api/prompt/addenda` | Read-only runtime prompt addenda + default synth prompt |
 | `GET` | `/v1/models` | OpenAI-compatible model listing (`fusion-panel`) |
-| `POST` | `/v1/chat/completions` | OpenAI-compatible chat (supports streaming + synth mode) |
+| `POST` | `/v1/chat/completions` | OpenAI-compatible chat (streaming, synth mode, client tools in synth mode) |
 | `GET` | `/docs` | Interactive OpenAPI documentation |
 
 ## Security Notes
@@ -549,7 +590,8 @@ All endpoints except `/health` and the UI require `Authorization: Bearer <privat
 
 ## Limitations & Notes
 
-- **No *client* tool / function calling on `/v1`.** The OpenAI-compatible endpoint (`/v1/chat/completions`, model id `fusion-panel`) does not support OpenAI tool calling: a `tools`/`tool_choice` array in the request is silently dropped before it reaches the slot models, and responses always close with `finish_reason: "stop"` and plain text content — never a `tool_calls` array. Agentic coding clients (OpenCode, Cline, etc.) will *appear* to work but no file or tool action ever executes; models may even narrate tool use as prose. This is partly by design: synth mode merges multiple models' prose, and structured tool calls from different models can't be meaningfully merged. Use the Fusion App's own web UI or a plain chat client (Open WebUI, or any OpenAI-compatible client that doesn't rely on tool calling); agentic clients are fine for plain Q&A chat only. This is unrelated to Fusion's own **Tools** feature, which runs server-side inside the slot's generation and never surfaces as `tool_calls` to clients.
+- **Client tool calling requires synth mode.** With synth mode OFF, `/v1/chat/completions` stays text-only: a `tools`/`tool_choice` array is ignored and responses always close with `finish_reason: "stop"`. Single-slot agentic use has no fusion value — point the client at the model directly instead. With synth mode ON, client tool calling is fully supported; see [Agentic tool calling on /v1](#agentic-tool-calling-on-v1).
+- **Agentic latency multiplies.** Every step of a client's tool loop runs the full panel (N parallel drafts + 1 synth call). Best-answer-over-speed by design — budget client timeouts for `steps × (draft + synth)` on local models.
 - **Reasoning models with small `max_tokens`.** A synth model that spends heavily on reasoning tokens can exhaust a small `max_tokens` budget before emitting any answer text, returning empty content. Give reasoning-heavy synth models generous token budgets.
 - **Single process.** The server runs as a single process (there is no `--workers` option). Slot configuration lives in process memory, so multiple workers would serve stale config after a settings change. This is not a practical limit — requests are async and the bottleneck is model inference, not the web server.
 - **Prompt-compression middleware.** If you route this app through prompt-compression or context-reduction middleware, exempt the Synthesizer stage: synthesis quality depends on the synth model seeing the other slots' full drafts, and lossy compression of those drafts degrades the merged answer silently. Compressing multi-turn *history* upstream is fine (and saves tokens × number of slots).

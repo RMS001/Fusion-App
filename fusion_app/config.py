@@ -77,6 +77,12 @@ class ToolsConfig(BaseModel):
     tool_timeout: float = Field(
         default=30.0, gt=0, description="Seconds allowed per single tool execution"
     )
+    draft_tool_result_chars: int = Field(
+        default=2000,
+        gt=0,
+        description="Truncate tool results to this length in the draft models' "
+        "view of agentic /v1 conversations (synth sees full fidelity)",
+    )
 
     @field_validator("web_search_backend")
     @classmethod

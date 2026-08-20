@@ -9,6 +9,7 @@ from .base import (
     LLMProvider,
     ProviderError,
     build_messages,
+    ollama_metrics,
     read_stream_error,
     try_read_body,
 )
@@ -125,11 +126,21 @@ class OllamaProvider(LLMProvider):
             message = data.get("message") or {}
             # Content is empty/absent when the model returns tool_calls.
             content = message.get("content") or ""
+            metrics = ollama_metrics(data)
+            usage = None
+            if metrics and "tokens_out" in metrics:
+                usage = {
+                    "prompt_tokens": metrics.get("tokens_in", 0),
+                    "completion_tokens": metrics["tokens_out"],
+                    "total_tokens": metrics.get("tokens_in", 0) + metrics["tokens_out"],
+                }
             return ChatResponse(
                 content=content,
                 model=model,
                 latency_ms=elapsed,
+                usage=usage,
                 tool_calls=self._parse_tool_calls(message),
+                metrics=metrics,
             )
         except httpx.HTTPStatusError as e:
             detail = await try_read_body(e.response)
@@ -168,9 +179,14 @@ class OllamaProvider(LLMProvider):
         self,
         messages: list[dict],
         model: str,
+        emit_metrics: bool = False,
         **kwargs,
     ) -> AsyncGenerator[str, None]:
-        """Yield plain-text content deltas. Raises ProviderError on failure."""
+        """Yield plain-text content deltas. Raises ProviderError on failure.
+
+        With emit_metrics=True, the final Ollama chunk's runtime stats are
+        yielded as a trailing {"metrics": {...}} dict.
+        """
         try:
             async with self._client.stream(
                 "POST",
@@ -194,6 +210,10 @@ class OllamaProvider(LLMProvider):
                     if delta:
                         yield delta
                     if data.get("done"):
+                        if emit_metrics:
+                            metrics = ollama_metrics(data)
+                            if metrics:
+                                yield {"metrics": metrics}
                         break
         except httpx.ConnectError:
             raise ProviderError(f"Cannot connect to Ollama at {self.base_url}")

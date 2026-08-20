@@ -5,7 +5,7 @@ import secrets
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Union
 from uuid import uuid4
 
 import httpx
@@ -18,6 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from .config import FusionConfig, SlotConfig, load_config, mask_key, save_config
 from .panel import PanelManager
 from .providers import ProviderError
+from .v1_agentic import normalize_client_messages, wire_tool_calls
 
 logger = logging.getLogger(__name__)
 security = HTTPBearer(auto_error=False)
@@ -99,7 +100,17 @@ def _v1_chunk(
     model: str,
     delta: Optional[str] = None,
     finish: Optional[str] = None,
+    tool_calls: Optional[list] = None,
 ) -> str:
+    if tool_calls is not None:
+        delta_obj: dict = {
+            "role": "assistant",
+            "tool_calls": [{"index": i, **tc} for i, tc in enumerate(tool_calls)],
+        }
+        if delta is not None:
+            delta_obj["content"] = delta
+    else:
+        delta_obj = {"content": delta} if delta is not None else {}
     frame = {
         "id": completion_id,
         "object": "chat.completion.chunk",
@@ -108,7 +119,7 @@ def _v1_chunk(
         "choices": [
             {
                 "index": 0,
-                "delta": {"content": delta} if delta is not None else {},
+                "delta": delta_obj,
                 "finish_reason": finish,
             }
         ],
@@ -320,6 +331,7 @@ def create_app() -> FastAPI:
         usage: Optional[dict] = None
         warning: Optional[str] = None
         tool_trace: Optional[list] = None
+        metrics: Optional[dict] = None
 
     def _serialize(resp) -> dict:
         return ChatResponseItem(
@@ -330,6 +342,7 @@ def create_app() -> FastAPI:
             usage=resp.usage,
             warning=resp.warning,
             tool_trace=resp.tool_trace,
+            metrics=resp.metrics,
         ).model_dump()
 
     @app.post("/api/chat", dependencies=[Depends(_require_api_key)])
@@ -361,6 +374,20 @@ def create_app() -> FastAPI:
         return {
             key: _serialize(resp) if resp is not None else None
             for key, resp in results.items()
+        }
+
+    # ── Prompt addenda (read-only constants for the Synth Prompt tab) ──
+
+    @app.get("/api/prompt/addenda", dependencies=[Depends(_require_api_key)])
+    async def prompt_addenda():
+        from .config import DEFAULT_SYNTH_PROMPT
+        from .panel import TOOLS_SYSTEM_ADDENDUM
+        from .v1_agentic import AGENTIC_TOOLS_ADDENDUM
+
+        return {
+            "tools_addendum": TOOLS_SYSTEM_ADDENDUM,
+            "agentic_addendum": AGENTIC_TOOLS_ADDENDUM,
+            "default_prompt": DEFAULT_SYNTH_PROMPT,
         }
 
     # ── Synth endpoint ────────────────────────────────────────────
@@ -445,6 +472,7 @@ def create_app() -> FastAPI:
                 synth_error = None
                 tool_trace: list = []
                 synth_warning = None
+                synth_metrics = None
                 try:
                     async for delta in manager.synthesize_stream_from_collected(
                         messages, collected_responses, yield_events=True, **kwargs
@@ -459,6 +487,9 @@ def create_app() -> FastAPI:
                             elif delta["type"] == "synth_meta":
                                 tool_trace = delta.get("trace") or []
                                 synth_warning = delta.get("warning")
+                                synth_metrics = delta.get("metrics") or synth_metrics
+                            elif delta["type"] == "synth_metrics":
+                                synth_metrics = delta.get("metrics") or synth_metrics
                             continue
                         full_content += delta
                         token_event = {"type": "synth_token", "content": delta}
@@ -475,6 +506,7 @@ def create_app() -> FastAPI:
                     "warning": synth_warning,
                     "tool_trace": tool_trace,
                     "latency_ms": (time.monotonic() - synth_started) * 1000,
+                    "metrics": synth_metrics,
                 }
                 yield f"event: synth\ndata: {json.dumps(synth_event)}\n\n"
 
@@ -512,6 +544,10 @@ def create_app() -> FastAPI:
         messages: list[V1Message] = Field(..., min_length=1, description="OpenAI message format")
         stream: bool = False
         max_tokens: Optional[int] = Field(default=None, gt=0)
+        tools: Optional[list[dict]] = Field(
+            default=None, description="OpenAI tool specs — agentic synth mode"
+        )
+        tool_choice: Optional[Union[str, dict]] = None
 
     @app.post("/v1/chat/completions", dependencies=[Depends(_require_api_key)])
     async def v1_chat_completions(body: V1ChatBody):
@@ -526,10 +562,130 @@ def create_app() -> FastAPI:
         if body.max_tokens:
             kwargs["max_tokens"] = body.max_tokens
 
+        if body.tools and cfg.synth_mode and cfg.synth_slot >= 0:
+            # Agentic synth: drafts advise on every turn, the synth model is
+            # the sole tool-caller toward the client. Client tools win — the
+            # internal fact-check loop is skipped for the synth turn.
+            normalized = normalize_client_messages(messages)
+            if body.tool_choice is not None:
+                kwargs["tool_choice"] = body.tool_choice
+            if body.stream:
+                return _v1_agentic_stream(manager, cfg, normalized, body.tools, kwargs)
+            return await _v1_agentic_once(manager, normalized, body.tools, kwargs)
+
+        # Without synth mode the /v1 endpoint stays text-only: client tools
+        # are ignored (single-slot fusion has no value — use the model
+        # directly in the client instead).
         if body.stream:
             return _v1_chat_stream(manager, cfg, messages, kwargs)
 
         return await _v1_chat_once(manager, cfg, messages, kwargs)
+
+    def _agentic_message(s) -> tuple[dict, str]:
+        """Assistant message dict + finish_reason from a synth ChatResponse."""
+        if s.tool_calls:
+            return (
+                {
+                    "role": "assistant",
+                    "content": s.content or None,
+                    "tool_calls": wire_tool_calls(s.tool_calls),
+                },
+                "tool_calls",
+            )
+        return {"role": "assistant", "content": s.content}, "stop"
+
+    async def _v1_agentic_once(
+        manager: PanelManager, messages: list[dict], tools: list[dict], kwargs: dict
+    ):
+        """Non-streaming agentic synth turn for /v1/chat/completions."""
+        empty_usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+        result = await manager.synthesize(messages, client_tools=tools, **kwargs)
+        s = result["synthesis"]
+        responses_meta = {
+            label: {"content": r.content, "model": r.model, "error": r.error, "metrics": r.metrics}
+            for label, r in result["responses"].items()
+        }
+        fusion_meta = {
+            "synth_model": s.model,
+            "synth_slot": manager.config.synth_slot,
+            "responses": responses_meta,
+            "agentic": True,
+            "warning": s.warning,
+            "metrics": s.metrics,
+        }
+        if s.error:
+            return _v1_error(s.error, "synth_failed", {"fusion_synth": fusion_meta})
+        message, finish = _agentic_message(s)
+        return {
+            "id": "fusion-synth-" + uuid4().hex[:12],
+            "object": "chat.completion",
+            "created": int(time.time()),
+            "model": s.model or "fusion-panel",
+            "choices": [
+                {"index": 0, "message": message, "finish_reason": finish}
+            ],
+            "usage": s.usage or empty_usage,
+            "fusion_synth": fusion_meta,
+        }
+
+    def _v1_agentic_stream(
+        manager: PanelManager,
+        cfg: FusionConfig,
+        messages: list[dict],
+        tools: list[dict],
+        kwargs: dict,
+    ) -> StreamingResponse:
+        """Streaming agentic synth turn: the whole turn (drafts + synth) runs
+        non-streaming; heartbeats keep the connection alive, then the result
+        is emitted as one delta — full tool_calls or the final text."""
+        created = int(time.time())
+        completion_id = "fusion-synth-stream-" + uuid4().hex[:12]
+        model = cfg.slots[cfg.synth_slot].model or "fusion-panel"
+
+        async def _gen():
+            task = asyncio.ensure_future(
+                manager.synthesize(messages, client_tools=tools, **kwargs)
+            )
+            try:
+                while True:
+                    try:
+                        result = await asyncio.wait_for(
+                            asyncio.shield(task), timeout=HEARTBEAT_INTERVAL
+                        )
+                        break
+                    except asyncio.TimeoutError:
+                        yield ": heartbeat\n\n"
+                s = result["synthesis"]
+                if s.error:
+                    err = {"error": {"message": s.error, "type": "upstream_error"}}
+                    yield f"data: {json.dumps(err)}\n\n"
+                    yield "data: [DONE]\n\n"
+                    return
+                if s.tool_calls:
+                    yield _v1_chunk(
+                        completion_id,
+                        created,
+                        model,
+                        delta=s.content or None,
+                        tool_calls=wire_tool_calls(s.tool_calls),
+                    )
+                    yield _v1_chunk(completion_id, created, model, finish="tool_calls")
+                else:
+                    if s.content:
+                        yield _v1_chunk(completion_id, created, model, delta=s.content)
+                    yield _v1_chunk(completion_id, created, model, finish="stop")
+                yield "data: [DONE]\n\n"
+            except Exception as e:
+                err = {"error": {"message": str(e), "type": "upstream_error"}}
+                yield f"data: {json.dumps(err)}\n\n"
+                yield "data: [DONE]\n\n"
+            finally:
+                if not task.done():
+                    task.cancel()
+
+        return StreamingResponse(
+            _gen(), media_type="text/event-stream", headers=SSE_HEADERS
+        )
 
     async def _v1_chat_once(
         manager: PanelManager, cfg: FusionConfig, messages: list[dict], kwargs: dict
@@ -540,7 +696,7 @@ def create_app() -> FastAPI:
             result = await manager.synthesize(messages, **kwargs)
             s = result["synthesis"]
             responses_meta = {
-                label: {"content": r.content, "model": r.model, "error": r.error}
+                label: {"content": r.content, "model": r.model, "error": r.error, "metrics": r.metrics}
                 for label, r in result["responses"].items()
             }
             fusion_meta = {
@@ -549,6 +705,7 @@ def create_app() -> FastAPI:
                 "responses": responses_meta,
                 "tool_trace": result.get("tool_trace") or [],
                 "warning": s.warning,
+                "metrics": s.metrics,
             }
             if s.error:
                 return _v1_error(s.error, "synth_failed", {"fusion_synth": fusion_meta})

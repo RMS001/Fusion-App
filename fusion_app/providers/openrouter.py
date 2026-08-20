@@ -9,6 +9,7 @@ from .base import (
     LLMProvider,
     ProviderError,
     build_messages,
+    derived_metrics,
     read_stream_error,
     try_read_body,
 )
@@ -103,6 +104,8 @@ class OpenRouterProvider(LLMProvider):
         }
         if tools:
             body["tools"] = tools
+            if kwargs.get("tool_choice") is not None:
+                body["tool_choice"] = kwargs["tool_choice"]
         if kwargs.get("max_tokens"):
             body["max_tokens"] = kwargs["max_tokens"]
         return body
@@ -141,6 +144,7 @@ class OpenRouterProvider(LLMProvider):
                 latency_ms=elapsed,
                 usage=usage,
                 tool_calls=self._parse_tool_calls(message),
+                metrics=derived_metrics(usage, elapsed),
             )
         except httpx.HTTPStatusError as e:
             detail = await try_read_body(e.response)
@@ -161,17 +165,28 @@ class OpenRouterProvider(LLMProvider):
         self,
         messages: list[dict],
         model: str,
+        emit_metrics: bool = False,
         **kwargs,
     ) -> AsyncGenerator[str, None]:
-        """Yield plain-text content deltas. Raises ProviderError on failure."""
+        """Yield plain-text content deltas. Raises ProviderError on failure.
+
+        With emit_metrics=True, usage is requested on the stream
+        (stream_options.include_usage) and yielded as a trailing
+        {"metrics": {...}} dict; tok/s is derived from wall time.
+        """
         if not self.api_key:
             raise ProviderError("OpenRouter API key not set")
 
+        body = self._body(messages, model, stream=True, **kwargs)
+        if emit_metrics:
+            body["stream_options"] = {"include_usage": True}
+        start = time.monotonic()
+        usage = None
         async with self._client.stream(
             "POST",
             OPENROUTER_CHAT_URL,
             headers=self._headers(),
-            json=self._body(messages, model, stream=True, **kwargs),
+            json=body,
             timeout=DEFAULT_TIMEOUT,
         ) as resp:
             if resp.status_code >= 400:
@@ -187,12 +202,18 @@ class OpenRouterProvider(LLMProvider):
                     data = json.loads(payload)
                 except json.JSONDecodeError:
                     continue
+                if data.get("usage"):
+                    usage = data["usage"]
                 choices = data.get("choices") or []
                 if not choices:
                     continue
                 delta = (choices[0].get("delta") or {}).get("content")
                 if delta:
                     yield delta
+        if emit_metrics:
+            metrics = derived_metrics(usage, (time.monotonic() - start) * 1000)
+            if metrics:
+                yield {"metrics": metrics}
 
     async def list_models(self) -> list[dict]:
         if not self.api_key:

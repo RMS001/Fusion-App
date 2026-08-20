@@ -10,8 +10,6 @@ const $$ = (s) => document.querySelectorAll(s);
 const statusBadge = $("#statusBadge");
 const openrouterBadge = $("#openrouterBadge");
 const ollamaBadge = $("#ollamaBadge");
-const settingsToggle = $("#settingsToggle");
-const settingsBody = $("#settingsBody");
 const openrouterKey = $("#openrouterKey");
 const openrouterKeyHint = $("#openrouterKeyHint");
 const ollamaUrl = $("#ollamaUrl");
@@ -51,6 +49,15 @@ const tavilyKeyHint = $("#tavilyKeyHint");
 const toolsMaxIterations = $("#toolsMaxIterations");
 const synthTools = $("#synthTools");
 const synthWarning = $("#synthWarning");
+const draftToolChars = $("#draftToolChars");
+const synthMetricsEl = $("#synthMetrics");
+const comparisonStrip = $("#comparisonStrip");
+const comparisonTable = $("#comparisonTable");
+const savePromptBtn = $("#savePromptBtn");
+const savePromptMsg = $("#savePromptMsg");
+const resetPromptBtn = $("#resetPromptBtn");
+const promptCharCount = $("#promptCharCount");
+const instructionsWrap = $("#instructionsWrap");
 
 // ── API fetch (adds the private API key when the server requires one) ──────
 function _storedApiKey() {
@@ -170,6 +177,128 @@ function showSynthWarning(text) {
   }
 }
 
+// ── Metrics ────────────────────────────────────────────────────────────────
+// Per-run store for the comparison table: slot index → {model, metrics, latency_ms}
+let runMetrics = {};
+
+function updatePromptCharCount() {
+  if (!promptCharCount) return;
+  const n = synthSystemPrompt.value.length;
+  promptCharCount.textContent = n ? `${n} chars (~${Math.round(n / 4)} tokens)` : "";
+}
+
+function fmtMs(ms) {
+  if (ms == null) return "—";
+  return ms >= 1000 ? (ms / 1000).toFixed(2) + "s" : Math.round(ms) + "ms";
+}
+
+// Build metric chips with DOM APIs (values come from external servers).
+function buildMetricsChips(metrics, latencyMs) {
+  const frag = document.createDocumentFragment();
+  const add = (label, valueText) => {
+    const span = document.createElement("span");
+    span.append(label + " ");
+    const b = document.createElement("b");
+    b.textContent = valueText;
+    span.appendChild(b);
+    frag.appendChild(span);
+  };
+  if (metrics?.ttft_ms != null) add("TTFT", fmtMs(metrics.ttft_ms));
+  if (metrics?.tok_per_sec != null) add("", `${metrics.tok_per_sec} tok/s`);
+  if (metrics?.tokens_out != null) add("out", `${metrics.tokens_out} tok`);
+  if (metrics?.tokens_in != null) add("in", `${metrics.tokens_in} tok`);
+  if (latencyMs != null) add("total", fmtMs(latencyMs));
+  if (metrics?.source) {
+    const src = document.createElement("span");
+    src.className = "metric-src";
+    src.textContent = metrics.source;
+    src.title =
+      metrics.source === "runtime"
+        ? "Reported by the model runtime itself"
+        : "Derived from token counts over wall-clock time (includes network)";
+    frag.appendChild(src);
+  }
+  return frag;
+}
+
+function renderSlotMetrics(panel, metrics, latencyMs) {
+  const strip = panel.querySelector(".metrics-strip");
+  if (!strip) return;
+  if (!metrics && latencyMs == null) {
+    strip.style.display = "none";
+    strip.textContent = "";
+    return;
+  }
+  strip.textContent = "";
+  strip.appendChild(buildMetricsChips(metrics, latencyMs));
+  strip.style.display = "";
+}
+
+function renderSynthMetrics(metrics, latencyMs) {
+  if (!synthMetricsEl) return;
+  if (!metrics) {
+    synthMetricsEl.style.display = "none";
+    synthMetricsEl.textContent = "";
+    return;
+  }
+  synthMetricsEl.textContent = "";
+  synthMetricsEl.appendChild(buildMetricsChips(metrics, latencyMs));
+  synthMetricsEl.style.display = "";
+}
+
+function recordRunMetrics(slotIdx, model, metrics, latencyMs) {
+  if (!metrics) return;
+  runMetrics[slotIdx] = { model, metrics, latency_ms: latencyMs };
+  updateComparison();
+}
+
+function clearRunMetrics() {
+  runMetrics = {};
+  comparisonStrip.style.display = "none";
+  comparisonTable.querySelector("tbody").textContent = "";
+  renderSynthMetrics(null);
+  document.querySelectorAll(".response-panel .metrics-strip").forEach((s) => {
+    s.style.display = "none";
+    s.textContent = "";
+  });
+}
+
+function updateComparison() {
+  const entries = Object.entries(runMetrics);
+  if (entries.length < 2) return;
+  const tbody = comparisonTable.querySelector("tbody");
+  tbody.textContent = "";
+  const bestTokS = Math.max(
+    ...entries.map(([, e]) => e.metrics.tok_per_sec ?? -1)
+  );
+  const bestTtft = Math.min(
+    ...entries.map(([, e]) => e.metrics.ttft_ms ?? Infinity)
+  );
+  const order = (k) => (k === "synth" ? 99 : parseInt(k, 10));
+  for (const [idx, e] of entries.sort((a, b) => order(a[0]) - order(b[0]))) {
+    const tr = document.createElement("tr");
+    const cells = [
+      idx === "synth" ? "⚡ synth" : `Slot ${idx}`,
+      e.model || "—",
+      e.metrics.ttft_ms != null ? fmtMs(e.metrics.ttft_ms) : "—",
+      e.metrics.tok_per_sec != null ? String(e.metrics.tok_per_sec) : "—",
+      e.metrics.tokens_out != null ? String(e.metrics.tokens_out) : "—",
+      e.latency_ms != null ? fmtMs(e.latency_ms) : "—",
+      e.metrics.source || "—",
+    ];
+    cells.forEach((text, ci) => {
+      const td = document.createElement("td");
+      td.textContent = text;
+      if (ci === 1) td.className = "model-cell";
+      if (ci === 2 && e.metrics.ttft_ms === bestTtft) td.classList.add("best");
+      if (ci === 3 && e.metrics.tok_per_sec === bestTokS) td.classList.add("best");
+      tr.appendChild(td);
+    });
+    tbody.appendChild(tr);
+  }
+  comparisonStrip.style.display = "";
+}
+
 // ── Helpers ────────────────────────────────────────────────────────────────
 function _updateSynthModeBadge() {
   const isActive = synthModeToggle.checked && parseInt(synthSlot.value) >= 0;
@@ -182,20 +311,74 @@ function _updateSynthModeBadge() {
   }
 }
 
+// ── View router (hash-based: #panel / #settings / #prompt / #instructions) ──
+const VIEWS = ["panel", "settings", "prompt", "instructions"];
+let addendaLoaded = false;
+let instructionsLoaded = false;
+
+function currentView() {
+  const h = location.hash.replace("#", "");
+  return VIEWS.includes(h) ? h : "panel";
+}
+
+function showView(name) {
+  for (const v of VIEWS) {
+    const el = $(`#view-${v}`);
+    if (el) el.style.display = v === name ? "" : "none";
+  }
+  $$(".view-tab").forEach((tab) => {
+    tab.classList.toggle("active", tab.dataset.view === name);
+  });
+  if (name === "prompt" && !addendaLoaded) loadAddenda();
+  if (name === "instructions" && !instructionsLoaded) loadInstructions();
+}
+
+async function loadAddenda() {
+  addendaLoaded = true;
+  try {
+    const resp = await apiFetch("/api/prompt/addenda");
+    if (!resp.ok) return;
+    const data = await resp.json();
+    $("#addendumTools").textContent = data.tools_addendum || "—";
+    $("#addendumAgentic").textContent = data.agentic_addendum || "—";
+    resetPromptBtn.dataset.defaultPrompt = data.default_prompt || "";
+  } catch (_) {
+    addendaLoaded = false; // retry on next visit
+  }
+}
+
+async function loadInstructions() {
+  instructionsLoaded = true;
+  try {
+    const resp = await fetch("instructions.html");
+    if (!resp.ok) throw new Error("HTTP " + resp.status);
+    instructionsWrap.innerHTML = await resp.text();
+  } catch (_) {
+    instructionsLoaded = false;
+    instructionsWrap.innerHTML =
+      '<p class="error">Could not load instructions.</p>';
+  }
+}
+
+function goToSettings(focusEl) {
+  location.hash = "#settings";
+  if (focusEl) focusEl.focus();
+}
+
 // ── Init ───────────────────────────────────────────────────────────────────
 document.addEventListener("DOMContentLoaded", async () => {
   buildSlotCards();
   buildResponsePanels();
+
+  showView(currentView());
+  window.addEventListener("hashchange", () => showView(currentView()));
+
   await loadConfig();
 
-  // If no OpenRouter key is set, auto-expand settings on first visit
-  if (!configData?.openrouter_key_set) {
-    settingsBody.classList.add("open");
+  // If no OpenRouter key is set, land on Settings on first visit
+  if (!configData?.openrouter_key_set && currentView() === "panel") {
+    location.hash = "#settings";
   }
-
-  settingsToggle.addEventListener("click", () => {
-    settingsBody.classList.toggle("open");
-  });
 
   toggleKeyVis.addEventListener("click", () => {
     const t = openrouterKey;
@@ -203,16 +386,27 @@ document.addEventListener("DOMContentLoaded", async () => {
   });
 
   // Click hint → focus the key input
-  openrouterKeyHint.addEventListener("click", () => {
-    settingsBody.classList.add("open");
-    openrouterKey.focus();
-  });
+  openrouterKeyHint.addEventListener("click", () => goToSettings(openrouterKey));
 
   // Private API key hint click → focus
-  privateApiKeyHint.addEventListener("click", () => {
-    settingsBody.classList.add("open");
-    privateApiKey.focus();
+  privateApiKeyHint.addEventListener("click", () => goToSettings(privateApiKey));
+
+  // Synth Prompt tab
+  savePromptBtn.addEventListener("click", async () => {
+    savePromptMsg.textContent = "Saving…";
+    await saveConfig();
+    savePromptMsg.textContent = saveMsg.textContent || "✓ Saved";
+    setTimeout(() => { savePromptMsg.textContent = ""; }, 2500);
   });
+  resetPromptBtn.addEventListener("click", async () => {
+    if (!addendaLoaded) await loadAddenda();
+    const def = resetPromptBtn.dataset.defaultPrompt;
+    if (def) {
+      synthSystemPrompt.value = def;
+      updatePromptCharCount();
+    }
+  });
+  synthSystemPrompt.addEventListener("input", updatePromptCharCount);
 
   // Toggle private API key visibility
   toggleApiKeyVisBtn.addEventListener("click", () => {
@@ -275,6 +469,7 @@ async function loadConfig() {
     // Synth system prompt
     if (configData.synth_system_prompt) {
       synthSystemPrompt.value = configData.synth_system_prompt;
+      updatePromptCharCount();
     }
 
     // Private API key
@@ -347,6 +542,7 @@ async function loadConfig() {
     webSearchBackend.value = tools.web_search_backend || "duckduckgo";
     searxngUrl.value = tools.searxng_base_url || "";
     toolsMaxIterations.value = tools.max_iterations ?? "";
+    draftToolChars.value = tools.draft_tool_result_chars ?? "";
     _setKeyHint(context7KeyHint, !!tools.context7_api_key_set);
     _setKeyHint(braveKeyHint, !!tools.brave_api_key_set);
     _setKeyHint(tavilyKeyHint, !!tools.tavily_api_key_set);
@@ -464,6 +660,10 @@ async function saveConfig() {
   const maxIter = toolsMaxIterations.value.trim();
   if (maxIter) {
     body.tools.max_iterations = parseInt(maxIter, 10);
+  }
+  const draftChars = draftToolChars.value.trim();
+  if (draftChars) {
+    body.tools.draft_tool_result_chars = parseInt(draftChars, 10);
   }
   if (context7Key.value.trim()) {
     body.tools.context7_api_key = context7Key.value.trim();
@@ -597,6 +797,7 @@ function buildResponsePanels() {
       <div class="response-content">
         <span class="placeholder">Awaiting prompt…</span>
       </div>
+      <div class="metrics-strip" style="display:none;"></div>
     `;
 
     responsesGrid.appendChild(div);
@@ -684,9 +885,10 @@ async function sendPrompt(streaming) {
     panel.querySelector(".latency").textContent = "";
   }
 
-  // Clear synth panel
+  // Clear synth panel + per-run metrics
   synthPanel.style.display = "none";
   synthContent.innerHTML = "";
+  clearRunMetrics();
 
   // Cancel any prior streaming
   if (abortController) {
@@ -775,6 +977,8 @@ async function sendSingleShot(prompt) {
       }
       renderSlotToolTrace(panel, item.tool_trace || []);
       showSlotWarning(panel, item.warning);
+      renderSlotMetrics(panel, item.metrics, item.latency_ms);
+      if (!item.error) recordRunMetrics(i, item.model, item.metrics, item.latency_ms);
     }
 
     // Synth mode response
@@ -790,6 +994,10 @@ async function sendSingleShot(prompt) {
       }
       renderToolTrace(synthResult.tool_trace || data.tool_trace);
       showSynthWarning(synthResult.warning);
+      renderSynthMetrics(synthResult.metrics, synthResult.latency_ms);
+      if (!synthResult.error) {
+        recordRunMetrics("synth", synthResult.model, synthResult.metrics, synthResult.latency_ms);
+      }
     } else {
       synthPanel.style.display = "none";
       renderToolTrace([]);
@@ -933,6 +1141,10 @@ async function sendStreaming(prompt, forceSynth = false) {
               }
               renderToolTrace(event.tool_trace || liveTrace);
               showSynthWarning(event.warning);
+              renderSynthMetrics(event.metrics, event.latency_ms);
+              if (!event.error) {
+                recordRunMetrics("synth", event.synth_model, event.metrics, event.latency_ms);
+              }
               synthPanel.style.display = "block";
               continue;
             }
@@ -956,6 +1168,8 @@ async function sendStreaming(prompt, forceSynth = false) {
                 renderSlotToolTrace(panel, event.tool_trace);
               }
               showSlotWarning(panel, event.warning);
+              renderSlotMetrics(panel, event.metrics, event.latency_ms);
+              recordRunMetrics(slotIdx, event.model, event.metrics, event.latency_ms);
             } else if (event.type === "error") {
               contentDiv.innerHTML = `<span class="error">Error: ${escapeHtml(event.error)}</span>`;
               if (event.tool_trace?.length) {
@@ -995,6 +1209,7 @@ async function sendSynth() {
     panel.querySelector(".latency").textContent = "";
   }
   clearAllSlotToolUI();
+  clearRunMetrics();
 
   // Cancel any prior in-flight request
   if (abortController) {

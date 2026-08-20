@@ -8,6 +8,7 @@ import httpx
 from .config import FusionConfig, SlotConfig
 from .providers import ChatResponse, OllamaProvider, OpenRouterProvider
 from .tools import Tool, build_tools, dispatch, specs
+from .v1_agentic import AGENTIC_TOOLS_ADDENDUM, draft_view
 
 logger = logging.getLogger(__name__)
 
@@ -301,6 +302,7 @@ class PanelManager:
                                     "full_content": resp.content,
                                     "tool_trace": event["trace"],
                                     "warning": resp.warning,
+                                    "metrics": resp.metrics,
                                 }
                             )
                 except Exception as e:
@@ -310,13 +312,24 @@ class PanelManager:
 
             provider = self.get_provider(slot)
             full_text = ""
+            ttft_ms: Optional[float] = None
+            metrics: Optional[dict] = None
 
             try:
-                async for chunk in provider.chat_stream(messages, slot.model, **kwargs):
+                async for chunk in provider.chat_stream(
+                    messages, slot.model, emit_metrics=True, **kwargs
+                ):
+                    if isinstance(chunk, dict):
+                        metrics = chunk.get("metrics") or metrics
+                        continue
+                    if ttft_ms is None:
+                        ttft_ms = (time.monotonic() - start) * 1000
                     full_text += chunk
                     await queue.put({"type": "token", "slot": i, "content": chunk})
 
                 elapsed = (time.monotonic() - start) * 1000
+                if ttft_ms is not None:
+                    metrics = {**(metrics or {}), "ttft_ms": round(ttft_ms)}
                 await queue.put(
                     {
                         "type": "done",
@@ -324,6 +337,7 @@ class PanelManager:
                         "model": slot.model,
                         "latency_ms": elapsed,
                         "full_content": full_text,
+                        "metrics": metrics,
                     }
                 )
             except Exception as e:
@@ -425,11 +439,18 @@ class PanelManager:
         return None
 
     async def synthesize(
-        self, messages: list[dict], **kwargs
+        self, messages: list[dict], client_tools: Optional[list[dict]] = None, **kwargs
     ) -> dict:
         """
         Send prompt to all enabled slots in parallel, then have the synth
         slot merge the best parts into a single optimal answer.
+
+        With client_tools (agentic /v1): messages must already be normalized
+        (see v1_agentic.normalize_client_messages); drafts get a plain-text
+        view of the tool history, the synth turn runs ONE call with the
+        client's tool specs — client tools win, the internal fact-check loop
+        is skipped for the synth turn — and the synthesis may carry
+        tool_calls for the client to execute.
 
         Returns:
             { "responses": { "Slot N (model)": ChatResponse, ... },
@@ -441,7 +462,17 @@ class PanelManager:
 
         synth_slot = self.config.slots[self.config.synth_slot]
 
-        responses = await self._gather_drafts(messages, **kwargs)
+        # tool_choice is synth-turn-only — a draft call carrying it without
+        # tools would be rejected upstream.
+        tool_choice = kwargs.pop("tool_choice", None)
+
+        if client_tools:
+            draft_messages = draft_view(
+                messages, client_tools, self.config.tools.draft_tool_result_chars
+            )
+        else:
+            draft_messages = messages
+        responses = await self._gather_drafts(draft_messages, **kwargs)
         if not responses:
             return {
                 "responses": {},
@@ -452,17 +483,29 @@ class PanelManager:
                 ),
             }
 
-        tools = self._slot_tools(synth_slot)
-        synth_messages = self._build_synth_messages(
-            messages, responses, tools_active=bool(tools)
-        )
-        if tools:
-            _, synthesis, trace = await self._chat_with_tools(
-                synth_slot, synth_messages, tools, **kwargs
+        if client_tools:
+            # Single decision turn: the CLIENT runs the loop and executes
+            # whatever tool_calls come back.
+            synth_messages = self._build_synth_messages_agentic(messages, responses)
+            synth_kwargs = dict(kwargs)
+            if tool_choice is not None:
+                synth_kwargs["tool_choice"] = tool_choice
+            synthesis = await self._chat_with_timeout(
+                synth_slot, synth_messages, tools=client_tools, **synth_kwargs
             )
-        else:
-            synthesis = await self._chat_with_timeout(synth_slot, synth_messages, **kwargs)
             trace = []
+        else:
+            tools = self._slot_tools(synth_slot)
+            synth_messages = self._build_synth_messages(
+                messages, responses, tools_active=bool(tools)
+            )
+            if tools:
+                _, synthesis, trace = await self._chat_with_tools(
+                    synth_slot, synth_messages, tools, **kwargs
+                )
+            else:
+                synthesis = await self._chat_with_timeout(synth_slot, synth_messages, **kwargs)
+                trace = []
 
         return {
             "responses": responses,
@@ -536,6 +579,7 @@ class PanelManager:
                         "type": "synth_meta",
                         "trace": event["trace"],
                         "warning": resp.warning,
+                        "metrics": resp.metrics,
                     }
                 if resp.error:
                     yield f"[Error: {resp.error}]"
@@ -544,10 +588,23 @@ class PanelManager:
             return
 
         synth_provider = self.get_provider(synth_slot)
+        start = time.monotonic()
+        ttft_ms: Optional[float] = None
+        metrics: Optional[dict] = None
         async for chunk in synth_provider.chat_stream(
-            synth_messages, synth_slot.model, **kwargs
+            synth_messages, synth_slot.model, emit_metrics=yield_events, **kwargs
         ):
+            if isinstance(chunk, dict):
+                metrics = chunk.get("metrics") or metrics
+                continue
+            if ttft_ms is None:
+                ttft_ms = (time.monotonic() - start) * 1000
             yield chunk
+        if yield_events:
+            if ttft_ms is not None:
+                metrics = {**(metrics or {}), "ttft_ms": round(ttft_ms)}
+            if metrics:
+                yield {"type": "synth_metrics", "metrics": metrics}
 
     def _build_synth_messages(
         self,
@@ -575,6 +632,33 @@ class PanelManager:
             system = f"{system}\n\n{TOOLS_SYSTEM_ADDENDUM}"
         return [
             {"role": "system", "content": system},
+            {"role": "user", "content": "\n".join(parts)},
+        ]
+
+    def _build_synth_messages_agentic(
+        self,
+        normalized_messages: list[dict],
+        responses: dict[str, ChatResponse],
+    ) -> list[dict]:
+        """Synth message array for agentic /v1 turns with client tools.
+
+        Unlike _build_synth_messages, the NATIVE conversation is preserved
+        (full history, real tool_calls / tool messages — providers translate
+        to their wire formats), so the synth model sees the whole trajectory
+        and real call ids. The drafts ride in as a trailing user message.
+        """
+        parts = ["# Draft Responses\n"]
+        for label, resp in responses.items():
+            msg = resp.error if resp.error else resp.content
+            parts.append(f"## {label}\n{msg}\n")
+        parts.append(
+            "\nDecide now: respond with the tool call(s) needed next, or "
+            "write the final answer to the conversation above."
+        )
+        system = f"{self.config.synth_system_prompt}\n\n{AGENTIC_TOOLS_ADDENDUM}"
+        return [
+            {"role": "system", "content": system},
+            *normalized_messages,
             {"role": "user", "content": "\n".join(parts)},
         ]
 
