@@ -11,13 +11,14 @@ from .base import (
     build_messages,
     ollama_metrics,
     read_stream_error,
+    strip_think,
     try_read_body,
 )
 
 DEFAULT_BASE_URL = "http://localhost:11434"
 # Backstop only — slot_timeout (panel._chat_with_timeout) is the real cap and
 # must stay below this, or httpx aborts first with a confusing error.
-DEFAULT_TIMEOUT = 1200.0
+DEFAULT_TIMEOUT = 2400.0
 MODELS_TIMEOUT = 30.0
 
 
@@ -125,7 +126,7 @@ class OllamaProvider(LLMProvider):
 
             message = data.get("message") or {}
             # Content is empty/absent when the model returns tool_calls.
-            content = message.get("content") or ""
+            content = strip_think(message.get("content") or "")
             metrics = ollama_metrics(data)
             usage = None
             if metrics and "tokens_out" in metrics:

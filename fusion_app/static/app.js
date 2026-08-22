@@ -724,7 +724,7 @@ function buildSlotCards() {
           <input class="slot-url-override" type="text" placeholder="e.g. http://192.168.1.10:11434" spellcheck="false" />
           <span class="slot-url-hint">Only needed for Ollama on a different machine. Leave blank to use the global URL from Settings.</span>
           <input class="slot-timeout" type="number" min="1" step="1" placeholder="Timeout (seconds)" />
-          <span class="slot-url-hint">Blank = global Slot Timeout from Settings. Ollama requests are hard-capped at 1200s by the HTTP client.</span>
+          <span class="slot-url-hint">Blank = global Slot Timeout from Settings. Ollama requests are hard-capped at 2400s by the HTTP client.</span>
           <label class="slot-tools-label"><input class="slot-tools" type="checkbox" /> 🔧 Tools (fact-checking)</label>
           <span class="slot-url-hint">Lets this slot verify claims via docs lookup, web search, and URL checks. Intended for the synth slot; adds up to Max Tool Rounds × timeout.</span>
         </div>
@@ -861,6 +861,10 @@ async function refreshModels(slotIndex) {
         if (m === currentVal) opt.selected = true;
         select.appendChild(opt);
       }
+      // The browser shows the first option even when nothing was selected —
+      // sync the hidden input (and response header) to what's displayed,
+      // otherwise the config saves with an empty model.
+      select.dispatchEvent(new Event("change"));
     }
   } catch (e) {
     refreshBtn.textContent = "✗ Error";

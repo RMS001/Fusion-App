@@ -559,6 +559,52 @@ Notes:
 - `fusion_synth.agentic: true` plus the per-turn draft responses ride along
   in non-streaming responses for debugging.
 
+## Benchmarking a panel
+
+Fusion needs no special benchmark mode — any eval harness that can talk to an
+OpenAI-compatible endpoint can score a panel by pointing it at
+`POST /v1/chat/completions` (model name is ignored; the configured slots
+answer). Things learned running GPQA Diamond against a three-model panel:
+
+- **Turn Tools off on every slot.** Published benchmark numbers are
+  closed-book. A slot with Tools enabled can web-search its way to an
+  answer, which inflates scores and adds minutes per question.
+- **Configure the panel first, then run.** Slot config applies instantly
+  (`PUT /api/config` or the UI), so changing models mid-run silently mixes
+  setups. Tag each run with the panel it measured. Check with
+  `GET /api/config` that the models you picked actually saved.
+- **Put the answer-format instruction in the user message**, e.g. *"end
+  with a single line `Answer: <letter>`"*. In synth mode the synthesizer
+  sees only the last user message plus the drafts — a `system` message is
+  not forwarded to the synth turn.
+- **Reasoning models are stripped automatically.** Non-streaming responses
+  have `<think>…</think>` blocks (and bare leading `…</think>` blocks)
+  removed before drafts reach the synthesizer and before the answer is
+  returned, so an extractor sees only the final text. Streamed output is not
+  stripped.
+- **Budget time generously.** Drafts run in parallel, then synthesis — so a
+  question costs roughly *slowest draft + synth*. With 30B-class local
+  models and long reasoning, expect 3–10 minutes per hard question. Raise
+  `slot_timeout` (Settings, or `PUT /api/config {"slot_timeout": 1800}`);
+  the Ollama HTTP backstop is 2400 s. Give the harness's own client timeout
+  room for both stages combined.
+- **Count errors.** A slot that times out returns its timeout message to the
+  synthesizer in place of a draft; if the synth slot itself times out the
+  request returns **502**. Treat those rows as unanswered — they cluster on
+  the hardest questions, so "accuracy on completed rows" reads high.
+- **Use `fusion_synth` for diagnosis.** Non-streaming synth responses carry
+  every draft's content, error, and metrics, which tells you *which* slot is
+  timing out or dragging the panel.
+
+Minimal runner shape (Python, `httpx`):
+
+```python
+body = {"model": "fusion-panel", "stream": False,
+        "messages": [{"role": "user", "content": prompt}]}
+r = httpx.post("http://localhost:8002/v1/chat/completions", json=body, timeout=4000)
+answer = r.json()["choices"][0]["message"]["content"]   # already think-stripped
+```
+
 ## API Endpoints
 
 All endpoints except `/health` and the UI require `Authorization: Bearer <private_api_key>` once a private key is set. The dashboard prompts for the key on first use and remembers it in the browser.

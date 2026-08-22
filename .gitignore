@@ -32,6 +32,10 @@ HANDOFF.md
 TEST_SETUP.md
 FUSION_EVAL_PLAN.md
 run_eval.py
+make_gpqa.py
+eval_status.py
+test_questions.csv
+results.csv
 V1_CLIENT_TOOLS_PLAN.md
 UI_REDESIGN_PLAN.md
 .claude/

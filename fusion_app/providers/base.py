@@ -1,4 +1,5 @@
 import json
+import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import AsyncGenerator, Optional
@@ -32,6 +33,24 @@ class ChatResponse:
     # {ttft_ms?, tokens_in?, tokens_out?, tok_per_sec?, prompt_tok_per_sec?,
     #  source: "runtime"|"derived"}
     metrics: Optional[dict] = None
+
+
+_THINK_BLOCK = re.compile(r"<think>.*?</think>", re.DOTALL)
+_THINK_LEADING = re.compile(r"\A.*?</think>", re.DOTALL)
+
+
+def strip_think(text: str) -> str:
+    """Remove inline reasoning from a model response.
+
+    Strips <think>...</think> blocks, plus a leading block that ends with
+    </think> without an opening tag (some models, e.g. ornith 1.5, emit
+    reasoning that way).
+    """
+    if "</think>" not in text:
+        return text
+    cleaned = _THINK_BLOCK.sub("", text)
+    cleaned = _THINK_LEADING.sub("", cleaned, count=1) if "</think>" in cleaned else cleaned
+    return cleaned.lstrip()
 
 
 def ollama_metrics(data: dict) -> Optional[dict]:

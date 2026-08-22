@@ -11,6 +11,7 @@ from .base import (
     build_messages,
     derived_metrics,
     read_stream_error,
+    strip_think,
     try_read_body,
 )
 
@@ -136,7 +137,7 @@ class OpenRouterProvider(LLMProvider):
 
             message = data["choices"][0]["message"]
             # content is null when the model returns tool_calls
-            content = message.get("content") or ""
+            content = strip_think(message.get("content") or "")
             usage = data.get("usage")
             return ChatResponse(
                 content=content,
