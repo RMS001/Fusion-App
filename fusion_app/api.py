@@ -180,7 +180,7 @@ def _v1_error(message: str, code: str, extra: Optional[dict] = None) -> JSONResp
 def create_app() -> FastAPI:
     app = FastAPI(
         title="Fusion App",
-        version="1.0.0",
+        version="1.1.0",
         description="Multi-LLM panel running OpenRouter + Ollama models.",
         lifespan=_lifespan,
     )
