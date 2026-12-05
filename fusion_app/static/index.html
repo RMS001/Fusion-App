@@ -14,6 +14,7 @@
       <h1 class="wordmark">FUS<em>I</em>ON</h1>
       <nav class="view-nav" id="viewNav">
         <a href="#panel" class="view-tab" data-view="panel">Panel</a>
+        <a href="#race" class="view-tab" data-view="race">Race</a>
         <a href="#settings" class="view-tab" data-view="settings">Settings</a>
         <a href="#prompt" class="view-tab" data-view="prompt">Synth Prompt</a>
         <a href="#instructions" class="view-tab" data-view="instructions">Instructions</a>
@@ -78,6 +79,58 @@
       </section>
     </main>
 
+    <!-- ══ View: Race ═══════════════════════════════════════════ -->
+    <main class="view" id="view-race" style="display:none;">
+      <section class="race-controls">
+        <label class="race-lbl" for="racePrompt">Race prompt</label>
+        <textarea id="racePrompt" rows="2" placeholder="Send one prompt to every enabled slot and race them…"></textarea>
+        <div class="race-actions">
+          <button class="btn btn-accent" id="raceStartBtn">Start race</button>
+          <button class="btn btn-quiet" id="raceStopBtn" disabled>Stop</button>
+          <div class="race-seg race-mode" role="group" aria-label="Mode">
+            <span id="raceModeLive">Live</span>
+            <span id="raceModeReplay">Replay</span>
+          </div>
+          <span class="race-rec" id="raceRec" style="display:none;"><span class="race-rec-dot" aria-hidden="true"></span><span id="raceRecText"></span></span>
+          <span class="race-msg" id="raceMsg" role="status"></span>
+        </div>
+      </section>
+
+      <p class="placeholder race-empty" id="raceEmpty">Start a race or replay a saved run.</p>
+
+      <div id="raceResults" style="display:none;">
+        <section class="race-lanes" id="raceLanes"></section>
+
+        <section class="race-charts">
+          <div class="race-card">
+            <div class="race-card-head"><h2>Tokens per second</h2><span class="race-sub">~tokens from stream chunks, 1s window</span></div>
+            <svg class="race-chart" id="raceRateChart" viewBox="0 0 520 210" role="img" aria-label="Line chart of tokens per second over time"></svg>
+          </div>
+          <div class="race-card">
+            <div class="race-card-head"><h2>Tokens generated</h2><span class="race-sub">~tokens from stream chunks, dot marks thinking to answer</span></div>
+            <svg class="race-chart" id="raceCumChart" viewBox="0 0 520 210" role="img" aria-label="Line chart of cumulative tokens over time"></svg>
+          </div>
+        </section>
+
+        <section class="race-card race-board">
+          <h2>Scoreboard</h2>
+          <div class="comparison-table-wrap">
+            <table class="comparison-table race-scoreboard" id="raceScoreboard">
+              <thead>
+                <tr><th>Slot</th><th>Model</th><th>Status</th><th>TTFT</th><th>tok/s think</th><th>tok/s answer</th><th>Think tokens</th><th>Answer tokens</th><th>Time to answer</th><th>Total</th></tr>
+              </thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </section>
+      </div>
+
+      <section class="race-card">
+        <div class="race-card-head"><h2>Saved runs</h2><span class="race-sub">every race is recorded with token timestamps, replay any of them side by side</span></div>
+        <div class="race-runs" id="raceRuns"></div>
+      </section>
+    </main>
+
     <!-- ══ View: Settings ═══════════════════════════════════════ -->
     <main class="view" id="view-settings" style="display:none;">
       <div class="settings-dash">
@@ -135,9 +188,17 @@
             <span class="key-hint">When ON, every chat auto-runs the synthesizer</span>
           </div>
           <div class="setting-row">
+            <label>Answer-Only Drafts</label>
+            <label class="toggle-switch">
+              <input type="checkbox" id="synthAnswerOnly" />
+              <span class="toggle-slider"></span>
+            </label>
+            <span class="key-hint">Synth sees only each draft's extracted final answer ("Answer: X" line) — no draft reasoning can sway it. For benchmark-style prompts.</span>
+          </div>
+          <div class="setting-row">
             <label>Slot Timeout (seconds)</label>
             <input type="number" id="slotTimeout" min="1" step="1" placeholder="300" spellcheck="false" />
-            <span class="key-hint">Default cap for non-streaming draft &amp; synth calls. Each slot can override it under Advanced. Ollama requests are hard-capped at 1200s by the HTTP client.</span>
+            <span class="key-hint">Default cap for non-streaming draft &amp; synth calls. Each slot can override it under Advanced. Ollama requests are hard-capped at 21600s by the HTTP client.</span>
           </div>
           <div class="setting-row">
             <label>Draft Tool-Result Chars</label>
@@ -242,5 +303,6 @@
   </div>
 
   <script src="app.js"></script>
+  <script src="race.js"></script>
 </body>
 </html>

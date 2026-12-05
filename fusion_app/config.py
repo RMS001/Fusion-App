@@ -102,7 +102,7 @@ class ToolsConfig(BaseModel):
 class SlotConfig(BaseModel):
     """Configuration for a single model slot (0-4)."""
 
-    provider: str = Field(default="openrouter", description="'openrouter' or 'ollama'")
+    provider: str = Field(default="openrouter", description="'openrouter', 'ollama', or 'openai' (any OpenAI-compatible /v1 endpoint via base_url_override)")
     model: str = Field(default="", description="Model identifier (e.g. 'gpt-4o', 'llama3.2')")
     enabled: bool = Field(default=False, description="Whether this slot is active")
     base_url_override: Optional[str] = Field(
@@ -119,6 +119,12 @@ class SlotConfig(BaseModel):
     tools_enabled: bool = Field(
         default=False,
         description="Let this slot call the built-in tools (intended for the synth slot)",
+    )
+    num_ctx: Optional[int] = Field(
+        default=None,
+        gt=0,
+        description="Context window (tokens) requested from Ollama for this slot "
+        "(options.num_ctx). None = the model's Ollama default. Ignored for OpenRouter.",
     )
 
     @field_validator("base_url_override")
@@ -156,6 +162,12 @@ class FusionConfig(BaseModel):
         default=300.0,
         gt=0,
         description="Max seconds to wait for a single slot's non-streaming response",
+    )
+    synth_answer_only: bool = Field(
+        default=False,
+        description="Synth sees only each draft's extracted final answer "
+        "('Answer: X' line) instead of the full draft text. Symmetric votes — "
+        "no draft reasoning can sway the synthesizer.",
     )
 
     tools: ToolsConfig = Field(default_factory=ToolsConfig)

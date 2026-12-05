@@ -1,4 +1,4 @@
-from .base import LLMProvider, ChatResponse, ProviderError
+from .base import LLMProvider, ChatResponse, ProviderError, strip_think
 from .openrouter import OpenRouterProvider
 from .ollama import OllamaProvider
 

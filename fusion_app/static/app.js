@@ -30,6 +30,7 @@ const synthLatency = $("#synthLatency");
 const synthContent = $("#synthContent");
 const synthSlot = $("#synthSlot");
 const synthModeToggle = $("#synthModeToggle");
+const synthAnswerOnly = $("#synthAnswerOnly");
 const synthSystemPrompt = $("#synthSystemPrompt");
 const privateApiKey = $("#privateApiKey");
 const privateApiKeyHint = $("#privateApiKeyHint");
@@ -311,8 +312,8 @@ function _updateSynthModeBadge() {
   }
 }
 
-// ── View router (hash-based: #panel / #settings / #prompt / #instructions) ──
-const VIEWS = ["panel", "settings", "prompt", "instructions"];
+// ── View router (hash-based: #panel / #race / #settings / #prompt / #instructions) ──
+const VIEWS = ["panel", "race", "settings", "prompt", "instructions"];
 let addendaLoaded = false;
 let instructionsLoaded = false;
 
@@ -331,6 +332,7 @@ function showView(name) {
   });
   if (name === "prompt" && !addendaLoaded) loadAddenda();
   if (name === "instructions" && !instructionsLoaded) loadInstructions();
+  if (name === "race") Race.onShow();
 }
 
 async function loadAddenda() {
@@ -464,6 +466,7 @@ async function loadConfig() {
 
     // Synth mode toggle
     synthModeToggle.checked = configData.synth_mode || false;
+    if (synthAnswerOnly) synthAnswerOnly.checked = !!configData.synth_answer_only;
     _updateSynthModeBadge();
 
     // Synth system prompt
@@ -519,8 +522,12 @@ async function loadConfig() {
       if (slotTools) {
         slotTools.checked = !!slot.tools_enabled;
       }
+      const slotNumCtx = card.querySelector(".slot-num-ctx");
+      if (slotNumCtx) {
+        slotNumCtx.value = slot.num_ctx ?? "";
+      }
       // Auto-expand Advanced section if any override is set
-      if (slot.base_url_override || slot.timeout || slot.tools_enabled) {
+      if (slot.base_url_override || slot.timeout || slot.tools_enabled || slot.num_ctx) {
         const advBody = card.querySelector(".slot-advanced-body");
         const advToggle = card.querySelector(".slot-advanced-toggle");
         if (advBody) advBody.style.display = "block";
@@ -620,6 +627,9 @@ async function saveConfig() {
     slotData.timeout = timeoutVal ? parseFloat(timeoutVal) : null;
     const toolsEl = card.querySelector(".slot-tools");
     slotData.tools_enabled = toolsEl ? toolsEl.checked : false;
+    const numCtxEl = card.querySelector(".slot-num-ctx");
+    const numCtxVal = numCtxEl ? numCtxEl.value.trim() : "";
+    slotData.num_ctx = numCtxVal ? parseInt(numCtxVal, 10) : null;
     slots.push(slotData);
   }
 
@@ -628,6 +638,7 @@ async function saveConfig() {
     ollama_base_url: ollamaUrl.value,
     synth_slot: parseInt(synthSlot.value, 10),
     synth_mode: synthModeToggle.checked,
+    synth_answer_only: synthAnswerOnly ? synthAnswerOnly.checked : false,
     slots,
   };
 
@@ -691,8 +702,10 @@ async function saveConfig() {
     privateApiKey.value = ""; // clear so user knows it's saved
     await loadConfig(); // reload to refresh badges
     setTimeout(() => { saveMsg.textContent = ""; }, 2000);
+    return true;
   } catch (e) {
     saveMsg.textContent = "✗ " + e.message;
+    return false;
   }
 }
 
@@ -715,6 +728,7 @@ function buildSlotCards() {
       <select class="slot-provider">
         <option value="openrouter" ${i === 0 ? "selected" : ""}>OpenRouter</option>
         <option value="ollama" ${i === 1 ? "selected" : ""}>Ollama</option>
+        <option value="openai">OpenAI-compatible</option>
       </select>
       <input class="slot-model-input" type="text" placeholder="e.g. gpt-4o, llama3.2"
              value="${i === 0 ? "openai/gpt-4o" : i === 1 ? "llama3.2" : ""}" spellcheck="false" />
@@ -724,7 +738,9 @@ function buildSlotCards() {
           <input class="slot-url-override" type="text" placeholder="e.g. http://192.168.1.10:11434" spellcheck="false" />
           <span class="slot-url-hint">Only needed for Ollama on a different machine. Leave blank to use the global URL from Settings.</span>
           <input class="slot-timeout" type="number" min="1" step="1" placeholder="Timeout (seconds)" />
-          <span class="slot-url-hint">Blank = global Slot Timeout from Settings. Ollama requests are hard-capped at 2400s by the HTTP client.</span>
+          <span class="slot-url-hint">Blank = global Slot Timeout from Settings. Ollama requests are hard-capped at 21600s by the HTTP client.</span>
+          <input class="slot-num-ctx" type="number" min="1" step="1" placeholder="Context window (tokens)" />
+          <span class="slot-url-hint">Ollama only: sent as num_ctx. Blank = the model's Ollama default (often 4K–8K, far below what the model supports). Raise it for long reasoning; costs VRAM for KV cache.</span>
           <label class="slot-tools-label"><input class="slot-tools" type="checkbox" /> 🔧 Tools (fact-checking)</label>
           <span class="slot-url-hint">Lets this slot verify claims via docs lookup, web search, and URL checks. Intended for the synth slot; adds up to Max Tool Rounds × timeout.</span>
         </div>
@@ -821,6 +837,14 @@ async function refreshModels(slotIndex) {
     if (provider === "ollama" && overrideVal) {
       modelsUrl += `?base_url=${encodeURIComponent(overrideVal)}`;
     }
+    if (provider === "openai") {
+      if (!overrideVal) {
+        refreshBtn.textContent = "✗ Set the base URL (incl. /v1) first";
+        setTimeout(() => { refreshBtn.textContent = "↻ Fetch models"; refreshBtn.disabled = false; }, 2500);
+        return;
+      }
+      modelsUrl += `?base_url=${encodeURIComponent(overrideVal)}`;
+    }
     const resp = await apiFetch(modelsUrl);
     const data = await resp.json();
 
@@ -831,7 +855,7 @@ async function refreshModels(slotIndex) {
     }
 
     // Build model list and show in dropdown via datalist
-    const models = provider === "openrouter" ? data.models.map(m => m.id) : data.models.map(m => m.name);
+    const models = provider === "ollama" ? data.models.map(m => m.name) : data.models.map(m => m.id);
     if (models.length === 0) {
       refreshBtn.textContent = "✗ No models found";
     } else {
@@ -881,6 +905,13 @@ async function refreshModels(slotIndex) {
 async function sendPrompt(streaming) {
   const prompt = promptInput.value.trim();
   if (!prompt) return;
+
+  // Slot edits live only in the browser until saved — save first so the
+  // server runs what the cards show.
+  if (!(await saveConfig())) {
+    showError(saveMsg.textContent);
+    return;
+  }
 
   // Clear previous responses
   for (let i = 0; i < SLOT_COUNT; i++) {
@@ -1063,6 +1094,10 @@ async function sendStreaming(prompt, forceSynth = false) {
     const decoder = new TextDecoder();
     let buffer = "";
     const fullTexts = {};
+    const thinkTexts = {};
+    // Draft reasoning, shown dimmed ahead of the answer text
+    const thinkHtml = (i) =>
+      thinkTexts[i] ? `<span class="thinking-text">${escapeHtml(thinkTexts[i])}</span>` : "";
     let synthText = "";
     const liveTrace = [];
     const slotTraces = {};
@@ -1159,14 +1194,19 @@ async function sendStreaming(prompt, forceSynth = false) {
             const contentDiv = panel.querySelector(".response-content");
             const latency = panel.querySelector(".latency");
 
-            if (event.type === "token") {
+            if (event.type === "thinking") {
+              thinkTexts[slotIdx] = (thinkTexts[slotIdx] || "") + event.content;
+              contentDiv.innerHTML = thinkHtml(slotIdx) + escapeHtml(fullTexts[slotIdx] || "") + '<span class="cursor"></span>';
+              contentDiv.scrollTop = contentDiv.scrollHeight;
+            } else if (event.type === "token") {
               if (!fullTexts[slotIdx]) fullTexts[slotIdx] = "";
               fullTexts[slotIdx] += event.content;
-              contentDiv.innerHTML = escapeHtml(fullTexts[slotIdx]) + '<span class="cursor"></span>';
+              contentDiv.innerHTML = thinkHtml(slotIdx) + escapeHtml(fullTexts[slotIdx]) + '<span class="cursor"></span>';
               contentDiv.scrollTop = contentDiv.scrollHeight;
             } else if (event.type === "done") {
               fullTexts[slotIdx] = event.full_content || fullTexts[slotIdx] || "";
               contentDiv.textContent = fullTexts[slotIdx];
+              contentDiv.insertAdjacentHTML("afterbegin", thinkHtml(slotIdx));
               latency.textContent = `⏱ ${event.latency_ms.toFixed(0)}ms`;
               if (event.tool_trace?.length) {
                 renderSlotToolTrace(panel, event.tool_trace);
@@ -1202,6 +1242,11 @@ async function sendStreaming(prompt, forceSynth = false) {
 async function sendSynth() {
   const prompt = promptInput.value.trim();
   if (!prompt) return;
+
+  if (!(await saveConfig())) {
+    showError(saveMsg.textContent);
+    return;
+  }
 
   // Hide previous synth panel
   synthPanel.style.display = "none";

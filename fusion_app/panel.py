@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import re
 import time
 from typing import AsyncGenerator, Optional, Union
 
@@ -7,6 +8,8 @@ import httpx
 
 from .config import FusionConfig, SlotConfig
 from .providers import ChatResponse, OllamaProvider, OpenRouterProvider
+from .providers.base import ThinkSplitter
+from .providers.openrouter import OPENAI_COMPAT_TIMEOUT
 from .tools import Tool, build_tools, dispatch, specs
 from .v1_agentic import AGENTIC_TOOLS_ADDENDUM, draft_view
 
@@ -60,6 +63,19 @@ class PanelManager:
                 )
             return self._providers["openrouter"]
 
+        elif slot.provider == "openai":
+            # Any OpenAI-compatible /v1 endpoint (llama-server, vLLM, ...).
+            # base_url_override must be the full base including /v1.
+            url = (slot.base_url_override or "").rstrip("/")
+            if not url:
+                raise ValueError("openai provider requires a base URL override")
+            provider_key = f"openai_{url}"
+            if provider_key not in self._providers:
+                self._providers[provider_key] = OpenRouterProvider(
+                    "", self._client, base_url=url, timeout=OPENAI_COMPAT_TIMEOUT
+                )
+            return self._providers[provider_key]
+
         elif slot.provider == "ollama":
             url = slot.base_url_override or self.config.ollama_base_url
             provider_key = f"ollama_{url}"
@@ -77,7 +93,8 @@ class PanelManager:
         timeout = slot.timeout or self.config.slot_timeout
         try:
             return await asyncio.wait_for(
-                provider.chat(messages, slot.model, **kwargs), timeout=timeout
+                provider.chat(messages, slot.model, num_ctx=slot.num_ctx, **kwargs),
+                timeout=timeout,
             )
         except asyncio.TimeoutError:
             return ChatResponse(
@@ -241,18 +258,27 @@ class PanelManager:
         messages: list[dict],
         exclude_slot: Optional[int] = None,
         only_slot: Optional[int] = None,
+        *,
+        thinking: bool = False,
+        use_tools: bool = True,
         **kwargs,
     ):
         """
         Async generator yielding streaming events:
 
         ``{"type": "token", "slot": 0, "content": "Hel"}``
+        ``{"type": "thinking", "slot": 0, "content": "..."}`` (thinking=True only)
         ``{"type": "done",  "slot": 0, "model": "...", "latency_ms": 1234, "full_content": "..."}``
         ``{"type": "error", "slot": 0, "error": "..."}``
 
         Args:
             exclude_slot: If set, skip this slot index (used for synth mode).
             only_slot: If set, stream only this slot index.
+            thinking: Emit reasoning (provider channel or inline <think>) as
+                thinking events, kept out of token events and full_content;
+                done metrics gain thinking_chunks / answer_chunks /
+                first_answer_ms.
+            use_tools: False skips the tool loop for every slot.
 
         Upstream slot tasks are cancelled if the consumer stops iterating
         (e.g. the HTTP client disconnects).
@@ -268,7 +294,7 @@ class PanelManager:
             # then its full text in one chunk (best answer over speed). Note
             # its model calls run under slot_timeout per call, unlike pure
             # streaming which has no wall clock.
-            tools = self._slot_tools(slot)
+            tools = self._slot_tools(slot) if use_tools else []
             if tools:
                 try:
                     async for event in self._chat_with_tools_events(
@@ -314,22 +340,59 @@ class PanelManager:
             full_text = ""
             ttft_ms: Optional[float] = None
             metrics: Optional[dict] = None
+            splitter = ThinkSplitter() if thinking else None
+            thinking_chunks = 0
+            answer_chunks = 0
+            first_answer_ms: Optional[float] = None
+
+            async def _emit(kind: str, text: str):
+                nonlocal full_text, thinking_chunks, answer_chunks, first_answer_ms
+                if kind == "thinking":
+                    thinking_chunks += 1
+                    await queue.put({"type": "thinking", "slot": i, "content": text})
+                    return
+                answer_chunks += 1
+                if first_answer_ms is None:
+                    first_answer_ms = (time.monotonic() - start) * 1000
+                full_text += text
+                await queue.put({"type": "token", "slot": i, "content": text})
 
             try:
                 async for chunk in provider.chat_stream(
-                    messages, slot.model, emit_metrics=True, **kwargs
+                    messages,
+                    slot.model,
+                    emit_metrics=True,
+                    emit_thinking=thinking,
+                    num_ctx=slot.num_ctx,
+                    **kwargs,
                 ):
-                    if isinstance(chunk, dict):
+                    if isinstance(chunk, dict) and "thinking" not in chunk:
                         metrics = chunk.get("metrics") or metrics
                         continue
                     if ttft_ms is None:
                         ttft_ms = (time.monotonic() - start) * 1000
-                    full_text += chunk
-                    await queue.put({"type": "token", "slot": i, "content": chunk})
+                    if isinstance(chunk, dict):
+                        await _emit("thinking", chunk["thinking"])
+                    elif splitter:
+                        for kind, text in splitter.feed(chunk):
+                            await _emit(kind, text)
+                    else:
+                        await _emit("answer", chunk)
+                if splitter:
+                    for kind, text in splitter.flush():
+                        await _emit(kind, text)
 
                 elapsed = (time.monotonic() - start) * 1000
                 if ttft_ms is not None:
                     metrics = {**(metrics or {}), "ttft_ms": round(ttft_ms)}
+                if thinking:
+                    metrics = {
+                        **(metrics or {}),
+                        "thinking_chunks": thinking_chunks,
+                        "answer_chunks": answer_chunks,
+                    }
+                    if first_answer_ms is not None:
+                        metrics["first_answer_ms"] = round(first_answer_ms)
                 await queue.put(
                     {
                         "type": "done",
@@ -592,7 +655,11 @@ class PanelManager:
         ttft_ms: Optional[float] = None
         metrics: Optional[dict] = None
         async for chunk in synth_provider.chat_stream(
-            synth_messages, synth_slot.model, emit_metrics=yield_events, **kwargs
+            synth_messages,
+            synth_slot.model,
+            emit_metrics=yield_events,
+            num_ctx=synth_slot.num_ctx,
+            **kwargs,
         ):
             if isinstance(chunk, dict):
                 metrics = chunk.get("metrics") or metrics
@@ -606,6 +673,22 @@ class PanelManager:
             if metrics:
                 yield {"type": "synth_metrics", "metrics": metrics}
 
+    @staticmethod
+    def _draft_final_answer(resp: ChatResponse) -> str:
+        """Extract a draft's bare final answer for answer-only synthesis.
+
+        Uses the last "Answer: X" line when present (the convention benchmark
+        prompts enforce); otherwise falls back to the draft's last non-empty
+        line. Errors are reported as such.
+        """
+        if resp.error:
+            return f"error: {resp.error}"
+        matches = re.findall(r"Answer:\s*(.+)", resp.content, flags=re.I)
+        if matches:
+            return f"answers: {matches[-1].strip()}"
+        lines = [ln.strip() for ln in resp.content.splitlines() if ln.strip()]
+        return f"final line: {lines[-1]}" if lines else "no answer"
+
     def _build_synth_messages(
         self,
         original_messages: list[dict],
@@ -614,13 +697,23 @@ class PanelManager:
     ) -> list[dict]:
         """Build the message array for the synthesizer model."""
         user_prompt = original_messages[-1]["content"] if original_messages else "(no prompt)"
-        parts = [
-            f"# Original Prompt\n{user_prompt}\n",
-            "# Draft Responses\n",
-        ]
-        for label, resp in responses.items():
-            msg = resp.error if resp.error else resp.content
-            parts.append(f"## {label}\n{msg}\n")
+        if self.config.synth_answer_only:
+            # Symmetric votes: no draft reasoning reaches the synthesizer.
+            parts = [
+                f"# Original Prompt\n{user_prompt}\n",
+                "# Draft Final Answers (answers only, no reasoning provided)\n",
+            ]
+            for label, resp in responses.items():
+                parts.append(f"- {label} {self._draft_final_answer(resp)}")
+            parts.append("")
+        else:
+            parts = [
+                f"# Original Prompt\n{user_prompt}\n",
+                "# Draft Responses\n",
+            ]
+            for label, resp in responses.items():
+                msg = resp.error if resp.error else resp.content
+                parts.append(f"## {label}\n{msg}\n")
 
         # Strategy-neutral: how to weigh the drafts is entirely the
         # synth_system_prompt's job — a merge/solve-first directive here would

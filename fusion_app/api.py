@@ -4,6 +4,7 @@ import logging
 import secrets
 import time
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional, Union
 from uuid import uuid4
@@ -15,9 +16,10 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from . import races
 from .config import FusionConfig, SlotConfig, load_config, mask_key, save_config
 from .panel import PanelManager
-from .providers import ProviderError
+from .providers import ProviderError, strip_think
 from .v1_agentic import normalize_client_messages, wire_tool_calls
 
 logger = logging.getLogger(__name__)
@@ -209,6 +211,7 @@ def create_app() -> FastAPI:
             "synth_slot": cfg.synth_slot,
             "synth_system_prompt": cfg.synth_system_prompt,
             "slot_timeout": cfg.slot_timeout,
+            "synth_answer_only": cfg.synth_answer_only,
             "slots": [s.model_dump() for s in cfg.slots],
             "tools": {
                 **cfg.tools.model_dump(),
@@ -235,6 +238,7 @@ def create_app() -> FastAPI:
         synth_slot: Optional[int] = Field(default=None, ge=-1, le=4)
         synth_system_prompt: Optional[str] = None
         slot_timeout: Optional[float] = Field(default=None, gt=0)
+        synth_answer_only: Optional[bool] = None
         slots: Optional[list[SlotConfig]] = Field(default=None, min_length=5, max_length=5)
         # Partial update: only the keys present are changed, so the UI can
         # omit secret fields it didn't touch instead of echoing masked values.
@@ -275,6 +279,18 @@ def create_app() -> FastAPI:
         tmp_slot = SlotConfig(provider="openrouter")
         provider = mgr.get_provider(tmp_slot)
         try:
+            models = await provider.list_models()
+            return {"models": models}
+        except Exception as e:
+            return {"models": [], "error": str(e)}
+
+    @app.get("/api/models/openai", dependencies=[Depends(_require_api_key)])
+    async def list_openai_models(base_url: str):
+        """Models from any OpenAI-compatible /v1 endpoint (llama-server, vLLM)."""
+        mgr = _get_manager()
+        try:
+            tmp_slot = SlotConfig(provider="openai", base_url_override=base_url)
+            provider = mgr.get_provider(tmp_slot)
             models = await provider.list_models()
             return {"models": models}
         except Exception as e:
@@ -447,7 +463,11 @@ def create_app() -> FastAPI:
             collected_responses: dict[str, str] = {}
 
             async for event in manager.chat_all_stream(
-                messages, exclude_slot=exclude_synth, only_slot=only_slot, **kwargs
+                messages,
+                exclude_slot=exclude_synth,
+                only_slot=only_slot,
+                thinking=True,
+                **kwargs,
             ):
                 yield f"event: {event['type']}\ndata: {json.dumps(event)}\n\n"
 
@@ -455,7 +475,12 @@ def create_app() -> FastAPI:
                 if event["type"] == "done" and event.get("full_content"):
                     slot_idx = event["slot"]
                     slot = cfg.slots[slot_idx]
-                    collected_responses[f"Slot {slot_idx} ({slot.model})"] = event["full_content"]
+                    # Streamed drafts arrive unstripped (only the non-streaming
+                    # provider path strips) — the synthesizer must never see
+                    # inline <think> reasoning.
+                    collected_responses[f"Slot {slot_idx} ({slot.model})"] = strip_think(
+                        event["full_content"]
+                    )
 
             # If synth was requested, stream it using already-collected responses
             if exclude_synth is not None and collected_responses:
@@ -515,6 +540,89 @@ def create_app() -> FastAPI:
             media_type="text/event-stream",
             headers=SSE_HEADERS,
         )
+
+    # ── Race view: all enabled slots streamed side by side ────────
+
+    class RaceBody(BaseModel):
+        prompt: str = Field(..., description="User message to send")
+        system_prompt: Optional[str] = None
+
+    @app.post("/api/race/stream", dependencies=[Depends(_require_api_key)])
+    async def race_stream(body: RaceBody):
+        """Every enabled slot (synth slot included, as a plain racer) streams
+        with thinking on and tools off. Each event carries t_ms on one shared
+        race clock; the race is saved only if the stream completes."""
+        manager = _get_manager()
+        cfg = _get_config()
+        messages = [{"role": "user", "content": body.prompt}]
+        kwargs = {}
+        if body.system_prompt:
+            kwargs["system_prompt"] = body.system_prompt
+        slots_meta = [
+            {"slot": i, "model": s.model, "provider": s.provider}
+            for i, s in enumerate(cfg.slots)
+            if s.enabled
+        ]
+
+        async def event_generator():
+            started = datetime.now(timezone.utc)
+            start = time.monotonic()
+            race_id = races.new_race_id(started)
+            meta = {
+                "type": "meta",
+                "status": "started",
+                "race_id": race_id,
+                "started_at": started.isoformat(),
+                "slots": slots_meta,
+            }
+            yield f"event: meta\ndata: {json.dumps(meta)}\n\n"
+
+            events: list[dict] = []
+            async for event in manager.chat_all_stream(
+                messages, thinking=True, use_tools=False, **kwargs
+            ):
+                out = {k: v for k, v in event.items() if k != "full_content"}
+                out["t_ms"] = int((time.monotonic() - start) * 1000)
+                events.append(out)
+                yield f"event: {out['type']}\ndata: {json.dumps(out)}\n\n"
+
+            duration_ms = int((time.monotonic() - start) * 1000)
+            races.save_race(
+                {
+                    "id": race_id,
+                    "created_at": started.isoformat(),
+                    "prompt": body.prompt,
+                    "system_prompt": body.system_prompt,
+                    "slots": slots_meta,
+                    "duration_ms": duration_ms,
+                    "events": events,
+                }
+            )
+            end = {"type": "race_end", "race_id": race_id, "t_ms": duration_ms, "saved": True}
+            yield f"event: race_end\ndata: {json.dumps(end)}\n\n"
+
+        return StreamingResponse(
+            event_generator(),
+            media_type="text/event-stream",
+            headers=SSE_HEADERS,
+        )
+
+    @app.get("/api/races", dependencies=[Depends(_require_api_key)])
+    async def list_races():
+        return {"races": races.list_races()}
+
+    @app.get("/api/races/{race_id}", dependencies=[Depends(_require_api_key)])
+    async def get_race(race_id: str):
+        race = races.load_race(race_id)
+        if race is None:
+            raise HTTPException(status_code=404, detail="Race not found")
+        return race
+
+    @app.delete("/api/races/{race_id}", dependencies=[Depends(_require_api_key)])
+    async def delete_race(race_id: str):
+        if not races.delete_race(race_id):
+            raise HTTPException(status_code=404, detail="Race not found")
+        return {"deleted": True}
 
     # ── OpenAI-compatible endpoints (/v1/*) ───────────────────────
 

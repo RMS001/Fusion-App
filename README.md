@@ -51,6 +51,7 @@ curl http://localhost:8000/health
 - **Per-slot URL override** — point individual slots to different Ollama nodes on your network
 - **OpenRouter support** — access 300+ cloud models (GPT-4o, Claude, Gemini, Llama, DeepSeek, etc.)
 - **Ollama support** — run local models (Llama 3.2, Mistral, Qwen, etc.) on one or many machines
+- **Any OpenAI-compatible server** — point a slot at `llama-server`, vLLM, or any other self-hosted `/v1` endpoint (provider **OpenAI-compatible** + URL override); no API key needed
 - **Parallel inference** — sends your prompt to all enabled slots simultaneously
 - **Streaming (SSE)** — token-by-token streaming to the UI or API consumers
 - **Synthesizer** — designate one slot as a "synth" to merge responses from all other models into a single optimal answer
@@ -60,8 +61,10 @@ curl http://localhost:8000/health
 - **Persistent config** — API keys and slot configuration saved to `~/.fusion_app/config.json` (file is `0600`; keys never leave the machine unmasked)
 - **Private API key** — one key secures **all** `/api/*` and `/v1/*` endpoints; the server refuses to bind to a non-loopback address without one (override with `--insecure`)
 - **Model discovery** — fetch available models from either provider with one click
+- **Race tab** — one prompt, every enabled slot racing side by side: live tok/s, thinking vs answer tokens, charts that fill in real time, and record/replay of every run (see [Race tab](#race-tab))
+- **Thinking capture** — a reasoning model's thinking streams separately from its answer and shows dimmed in the Race and Panel views; the synthesizer never sees it
 - **Benchmark metrics** — TTFT, tokens/sec, and token counts on every response, with a side-by-side comparison table per run; Ollama numbers come from the runtime itself, never estimated
-- **"Solar Forge" dashboard** — solarized-light web UI with four views: Panel, a Settings dashboard, a dedicated Synth Prompt editor (with the runtime addenda shown read-only), and built-in Instructions covering OpenWebUI/OpenCode/AnythingLLM setup
+- **"Solar Forge" dashboard** — solarized-light web UI with five views: Panel, Race (live model race with record/replay), a Settings dashboard, a dedicated Synth Prompt editor (with the runtime addenda shown read-only), and built-in Instructions covering OpenWebUI/OpenCode/AnythingLLM setup
 - **REST API** — every feature exposed via clean HTTP endpoints for agent integration
 - **OpenAI-compatible API** — use the whole panel as a single "model" from Open WebUI, OpenCode, any OpenAI SDK, or custom scripts
 - **Agentic tool calling** — with synth mode on, `/v1` accepts client `tools` and every turn of the tool loop runs the full panel (see [Agentic tool calling on /v1](#agentic-tool-calling-on-v1))
@@ -89,7 +92,8 @@ fusion-app/
 │   └── static/
 │       ├── index.html              # Dashboard UI
 │       ├── style.css
-│       └── app.js
+│       ├── app.js
+│       └── race.js                 # Race tab (live + replay)
 ├── tests/
 │   ├── conftest.py                 # Shared fixtures (temp config, test client)
 │   ├── test_api.py                 # API endpoint tests
@@ -114,7 +118,7 @@ fusion-app/
    - Set a **Private API Key** to secure the `/api/*` and `/v1/*` endpoints (required before exposing the server beyond localhost)
 4. Toggle slots on/off, select providers, and pick models
 5. Optionally set a **URL Override** per slot to target different Ollama nodes
-6. Type a prompt and click **Send to All**, **Stream**, or **⚡ Synthesize**
+6. Type a prompt and click **Send to All**, **Stream**, or **⚡ Synthesize** — each send saves the current slot settings first, so what the cards show is what runs
 
 ### REST API
 
@@ -455,11 +459,13 @@ Config is stored at `~/.fusion_app/config.json` and auto-saved from the UI.
 | `synth_mode` | `false` | When true, every `/api/chat` and `/v1/chat/completions` auto-runs the synth |
 | `synth_slot` | `-1` | Slot index (0-4) to use as synthesizer, or -1 to disable |
 | `synth_system_prompt` | *(built-in)* | System prompt for the synthesizer model (customizable) |
+| `synth_answer_only` | `false` | Synth sees only each draft's extracted final answer (its `Answer: X` line) instead of the full draft text, so no draft's reasoning can sway it |
 | `slot_timeout` | `300` | Max seconds to wait for a single slot's non-streaming response |
-| `slots[0..4].provider` | varies | `"openrouter"` or `"ollama"` |
+| `slots[0..4].provider` | varies | `"openrouter"`, `"ollama"`, or `"openai"` (any OpenAI-compatible `/v1` endpoint, set via `base_url_override`) |
 | `slots[0..4].model` | varies | Model identifier |
 | `slots[0..4].enabled` | varies | Whether this slot is active |
-| `slots[0..4].base_url_override` | `null` | Override URL for this slot (e.g. a specific Ollama node IP) |
+| `slots[0..4].base_url_override` | `null` | Override URL for this slot (e.g. a specific Ollama node IP, or the `/v1` base URL of an OpenAI-compatible server) |
+| `slots[0..4].num_ctx` | `null` | Context window (tokens) requested from Ollama for this slot; `null` = the model's Ollama default. Ollama only |
 | `slots[0..4].tools_enabled` | `false` | Let this slot call the built-in fact-checking tools (see **Tools**) |
 | `tools.context7_enabled` | `true` | Offer the Context7 documentation-lookup tools |
 | `tools.context7_api_key` | `""` | Optional Context7 key (`ctx7sk-…`) — raises rate limits |
@@ -605,6 +611,40 @@ r = httpx.post("http://localhost:8002/v1/chat/completions", json=body, timeout=4
 answer = r.json()["choices"][0]["message"]["content"]   # already think-stripped
 ```
 
+## Race tab
+
+The **Race** tab sends one prompt to every enabled slot and shows them
+racing side by side. Synthesis is not involved, and built-in tools are off
+for the race so every slot streams directly.
+
+![The Race tab after a finished run: three lanes, tokens-per-second and cumulative-token charts, scoreboard, and saved runs](docs/race.png)
+*A finished race across three self-hosted OpenAI-compatible endpoints.*
+
+**Start race** saves the current slot settings first, same as the Panel's
+send buttons.
+
+- **One lane per slot**: live status (waiting, thinking, answering, done
+  with finish place, error), tok/s with a sparkline, TTFT, elapsed time,
+  token count, a thinking-vs-answer split bar, and the streamed text.
+- **Thinking capture**: a reasoning model's thinking is streamed
+  separately from its answer and shown dimmed ahead of the answer text.
+  The Panel tab's **Stream** view shows draft thinking the same way.
+- **Charts and scoreboard**: tokens/sec over time, cumulative tokens with
+  a marker where each slot switched from thinking to answering, and a
+  scoreboard (TTFT, think/answer speed, think/answer tokens, time to
+  answer, total) with the best value per column highlighted.
+- **Record and replay**: every race is saved with per-chunk timestamps
+  under `~/.fusion_app/races/`. **Saved runs** lists them; replay any run
+  at 1x, 4x, or 16x through the same view, or delete it.
+
+Estimates: while a race runs, counts are stream chunks (one streamed piece
+of text per unit), which only approximate tokens, so they are shown with a
+leading `~`. When a slot finishes, its exact output-token total from the
+runtime replaces the estimate. If the runtime also reports reasoning tokens,
+the thinking/answer split is exact; otherwise it is scaled from the chunk
+ratio and keeps the `~` (hover for "estimated from stream chunks"). The
+two charts always plot chunk counts.
+
 ## API Endpoints
 
 All endpoints except `/health` and the UI require `Authorization: Bearer <private_api_key>` once a private key is set. The dashboard prompts for the key on first use and remembers it in the browser.
@@ -617,8 +657,13 @@ All endpoints except `/health` and the UI require `Authorization: Bearer <privat
 | `POST` | `/api/chat` | Send prompt (all slots, single slot, or auto-synth) |
 | `POST` | `/api/chat/stream` | SSE streaming from all enabled slots (+ synth if enabled) |
 | `POST` | `/api/synth` | Send prompt to all slots, then synth merges them |
+| `POST` | `/api/race/stream` | SSE race across all enabled slots (thinking + answer chunks with timestamps); recorded on finish |
+| `GET` | `/api/races` | List saved races, newest first |
+| `GET` | `/api/races/{id}` | One saved race with its full event log (for replay) |
+| `DELETE` | `/api/races/{id}` | Delete a saved race |
 | `GET` | `/api/models/openrouter` | List OpenRouter models |
 | `GET` | `/api/models/ollama` | List Ollama models (`?base_url=` targets a specific node) |
+| `GET` | `/api/models/openai` | List models on an OpenAI-compatible server (`?base_url=` is its `/v1` URL) |
 | `GET` | `/api/models/ollama/capabilities` | Tool-capability check for one model (`?model=`, `?base_url=`) |
 | `GET` | `/api/prompt/addenda` | Read-only runtime prompt addenda + default synth prompt |
 | `GET` | `/v1/models` | OpenAI-compatible model listing (`fusion-panel`) |

@@ -18,7 +18,7 @@ from .base import (
 DEFAULT_BASE_URL = "http://localhost:11434"
 # Backstop only — slot_timeout (panel._chat_with_timeout) is the real cap and
 # must stay below this, or httpx aborts first with a confusing error.
-DEFAULT_TIMEOUT = 2400.0
+DEFAULT_TIMEOUT = 21600.0
 MODELS_TIMEOUT = 30.0
 
 
@@ -102,8 +102,13 @@ class OllamaProvider(LLMProvider):
         }
         if tools:
             body["tools"] = tools
+        options = {}
         if kwargs.get("max_tokens"):
-            body["options"] = {"num_predict": kwargs["max_tokens"]}
+            options["num_predict"] = kwargs["max_tokens"]
+        if kwargs.get("num_ctx"):
+            options["num_ctx"] = kwargs["num_ctx"]
+        if options:
+            body["options"] = options
         return body
 
     async def chat(
@@ -181,12 +186,17 @@ class OllamaProvider(LLMProvider):
         messages: list[dict],
         model: str,
         emit_metrics: bool = False,
+        emit_thinking: bool = False,
         **kwargs,
     ) -> AsyncGenerator[str, None]:
         """Yield plain-text content deltas. Raises ProviderError on failure.
 
         With emit_metrics=True, the final Ollama chunk's runtime stats are
-        yielded as a trailing {"metrics": {...}} dict.
+        yielded as a trailing {"metrics": {...}} dict. With emit_thinking=True,
+        message.thinking deltas are yielded as {"thinking": "..."} dicts. The
+        request's `think` field is left unset (model default), so thinking
+        models still separate their reasoning and non-thinking models don't
+        reject the request.
         """
         try:
             async with self._client.stream(
@@ -207,7 +217,10 @@ class OllamaProvider(LLMProvider):
                         continue
                     if data.get("error"):
                         raise ProviderError(str(data["error"]))
-                    delta = (data.get("message") or {}).get("content")
+                    message = data.get("message") or {}
+                    if emit_thinking and message.get("thinking"):
+                        yield {"thinking": message["thinking"]}
+                    delta = message.get("content")
                     if delta:
                         yield delta
                     if data.get("done"):

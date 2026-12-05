@@ -14,6 +14,8 @@ def _patch_config_path(tmp_path: Path, monkeypatch):
 
     test_path = tmp_path / "config.json"
     monkeypatch.setattr(cfg_module, "DEFAULT_CONFIG_PATH", test_path)
+    from fusion_app import races
+    monkeypatch.setattr(races, "RACES_DIR", tmp_path / "races")
     # Keep tests hermetic — never pick up a real key from the environment
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
     # Start each test with a fresh empty config

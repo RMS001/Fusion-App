@@ -36,6 +36,11 @@ make_gpqa.py
 eval_status.py
 test_questions.csv
 results.csv
+results-dev.csv
 V1_CLIENT_TOOLS_PLAN.md
 UI_REDESIGN_PLAN.md
 .claude/
+live_status.json
+EVAL_LIVE_STREAM_PLAN.md
+BENCHMARK_V2_PLAN.md
+synth_prompt_v2_backup.txt

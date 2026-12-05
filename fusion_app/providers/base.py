@@ -53,6 +53,55 @@ def strip_think(text: str) -> str:
     return cleaned.lstrip()
 
 
+class ThinkSplitter:
+    """Stateful splitter for inline <think>...</think> reasoning in a stream.
+
+    feed() returns ("thinking"|"answer", text) pieces; a tag split across
+    chunk boundaries is held back until it can be resolved. Only an explicit
+    <think> opens a thinking span — a bare leading </think> (ornith-style)
+    flows through as answer text (strip_think still handles it for synth).
+    """
+
+    _OPEN = "<think>"
+    _CLOSE = "</think>"
+
+    def __init__(self):
+        self._in_think = False
+        self._buf = ""
+
+    def _kind(self) -> str:
+        return "thinking" if self._in_think else "answer"
+
+    def feed(self, text: str) -> list[tuple[str, str]]:
+        self._buf += text
+        out: list[tuple[str, str]] = []
+        while self._buf:
+            tag = self._CLOSE if self._in_think else self._OPEN
+            idx = self._buf.find(tag)
+            if idx >= 0:
+                if idx:
+                    out.append((self._kind(), self._buf[:idx]))
+                self._buf = self._buf[idx + len(tag):]
+                self._in_think = not self._in_think
+                continue
+            # Hold back the longest suffix that could still become the tag.
+            keep = next(
+                (k for k in range(len(tag) - 1, 0, -1) if self._buf.endswith(tag[:k])), 0
+            )
+            emit = self._buf[: len(self._buf) - keep]
+            if emit:
+                out.append((self._kind(), emit))
+            self._buf = self._buf[len(self._buf) - keep:]
+            break
+        return out
+
+    def flush(self) -> list[tuple[str, str]]:
+        """Emit any held-back text (an unfinished tag is just text)."""
+        out = [(self._kind(), self._buf)] if self._buf else []
+        self._buf = ""
+        return out
+
+
 def ollama_metrics(data: dict) -> Optional[dict]:
     """Token metrics from an Ollama final response/chunk (durations in ns).
 
@@ -95,6 +144,9 @@ def derived_metrics(usage: Optional[dict], gen_ms: float) -> Optional[dict]:
         m["tokens_out"] = completion_tokens
     if completion_tokens and gen_ms > 0:
         m["tok_per_sec"] = round(completion_tokens / (gen_ms / 1000), 1)
+    reasoning_tokens = (usage.get("completion_tokens_details") or {}).get("reasoning_tokens")
+    if reasoning_tokens is not None:
+        m["reasoning_tokens"] = reasoning_tokens
     if not m:
         return None
     m["source"] = "derived"
@@ -151,12 +203,15 @@ class LLMProvider(ABC):
         messages: list[dict],
         model: str,
         emit_metrics: bool = False,
+        emit_thinking: bool = False,
         **kwargs,
     ) -> AsyncGenerator[str, None]:
         """Send messages and yield plain-text content deltas as they arrive.
 
         With emit_metrics=True, a final {"metrics": {...}} dict may be
         yielded after the last text delta (consumers must isinstance-guard).
+        With emit_thinking=True, deltas from the provider's separate
+        reasoning channel are yielded as {"thinking": "..."} dicts.
         Raises ProviderError (or an httpx error) on failure — never yields
         error payloads as content.
         """

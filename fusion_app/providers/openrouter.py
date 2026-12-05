@@ -15,26 +15,48 @@ from .base import (
     try_read_body,
 )
 
-OPENROUTER_CHAT_URL = "https://openrouter.ai/api/v1/chat/completions"
-OPENROUTER_MODELS_URL = "https://openrouter.ai/api/v1/models"
+OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+OPENROUTER_CHAT_URL = f"{OPENROUTER_BASE_URL}/chat/completions"
+OPENROUTER_MODELS_URL = f"{OPENROUTER_BASE_URL}/models"
 DEFAULT_TIMEOUT = 180.0
+# Self-hosted OpenAI-compatible servers (llama-server, vLLM) run big local
+# models — give them the same generous budget as the Ollama provider.
+OPENAI_COMPAT_TIMEOUT = 21600.0
 MODELS_TIMEOUT = 30.0
 
 
 class OpenRouterProvider(LLMProvider):
-    """Provider for OpenRouter's unified API."""
+    """Provider for OpenRouter's unified API — or, with a custom base_url,
+    any OpenAI-compatible /v1 endpoint (llama-server, vLLM, ...)."""
 
-    def __init__(self, api_key: str, client: httpx.AsyncClient):
+    def __init__(
+        self,
+        api_key: str,
+        client: httpx.AsyncClient,
+        base_url: str = OPENROUTER_BASE_URL,
+        timeout: float = DEFAULT_TIMEOUT,
+    ):
         self.api_key = api_key
         self._client = client
+        self.base_url = base_url.rstrip("/")
+        self.timeout = timeout
+
+    def _chat_url(self) -> str:
+        return f"{self.base_url}/chat/completions"
+
+    def _models_url(self) -> str:
+        return f"{self.base_url}/models"
 
     def _headers(self) -> dict:
-        return {
-            "Authorization": f"Bearer {self.api_key}",
+        headers = {
             "Content-Type": "application/json",
             "HTTP-Referer": "https://github.com/fusion-app",
             "X-Title": "Fusion App",
         }
+        # Self-hosted endpoints commonly run without auth.
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        return headers
 
     @staticmethod
     def _to_wire_message(msg: dict) -> dict:
@@ -118,7 +140,7 @@ class OpenRouterProvider(LLMProvider):
         tools: Optional[list[dict]] = None,
         **kwargs,
     ) -> ChatResponse:
-        if not self.api_key:
+        if not self.api_key and self.base_url == OPENROUTER_BASE_URL:
             return ChatResponse(
                 content="", model=model, error="OpenRouter API key not set"
             )
@@ -126,10 +148,10 @@ class OpenRouterProvider(LLMProvider):
         start = time.monotonic()
         try:
             resp = await self._client.post(
-                OPENROUTER_CHAT_URL,
+                self._chat_url(),
                 headers=self._headers(),
                 json=self._body(messages, model, stream=False, tools=tools, **kwargs),
-                timeout=DEFAULT_TIMEOUT,
+                timeout=self.timeout,
             )
             resp.raise_for_status()
             data = resp.json()
@@ -167,6 +189,7 @@ class OpenRouterProvider(LLMProvider):
         messages: list[dict],
         model: str,
         emit_metrics: bool = False,
+        emit_thinking: bool = False,
         **kwargs,
     ) -> AsyncGenerator[str, None]:
         """Yield plain-text content deltas. Raises ProviderError on failure.
@@ -174,8 +197,10 @@ class OpenRouterProvider(LLMProvider):
         With emit_metrics=True, usage is requested on the stream
         (stream_options.include_usage) and yielded as a trailing
         {"metrics": {...}} dict; tok/s is derived from wall time.
+        With emit_thinking=True, reasoning deltas are yielded as
+        {"thinking": "..."} dicts.
         """
-        if not self.api_key:
+        if not self.api_key and self.base_url == OPENROUTER_BASE_URL:
             raise ProviderError("OpenRouter API key not set")
 
         body = self._body(messages, model, stream=True, **kwargs)
@@ -185,10 +210,10 @@ class OpenRouterProvider(LLMProvider):
         usage = None
         async with self._client.stream(
             "POST",
-            OPENROUTER_CHAT_URL,
+            self._chat_url(),
             headers=self._headers(),
             json=body,
-            timeout=DEFAULT_TIMEOUT,
+            timeout=self.timeout,
         ) as resp:
             if resp.status_code >= 400:
                 detail = await read_stream_error(resp)
@@ -208,7 +233,15 @@ class OpenRouterProvider(LLMProvider):
                 choices = data.get("choices") or []
                 if not choices:
                     continue
-                delta = (choices[0].get("delta") or {}).get("content")
+                delta_obj = choices[0].get("delta") or {}
+                if emit_thinking:
+                    # llama-server/vLLM/DeepSeek use reasoning_content,
+                    # OpenRouter uses reasoning; some servers send both with
+                    # the same text, so take one, never both.
+                    reasoning = delta_obj.get("reasoning_content") or delta_obj.get("reasoning")
+                    if reasoning:
+                        yield {"thinking": reasoning}
+                delta = delta_obj.get("content")
                 if delta:
                     yield delta
         if emit_metrics:
@@ -217,11 +250,11 @@ class OpenRouterProvider(LLMProvider):
                 yield {"metrics": metrics}
 
     async def list_models(self) -> list[dict]:
-        if not self.api_key:
+        if not self.api_key and self.base_url == OPENROUTER_BASE_URL:
             return []
         try:
             resp = await self._client.get(
-                OPENROUTER_MODELS_URL, headers=self._headers(), timeout=MODELS_TIMEOUT
+                self._models_url(), headers=self._headers(), timeout=MODELS_TIMEOUT
             )
             resp.raise_for_status()
             data = resp.json()
